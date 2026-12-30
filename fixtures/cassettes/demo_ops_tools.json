@@ -1,0 +1,265 @@
+{
+  "schema_version": "1.0",
+  "transport": "stdio",
+  "initialize_result": {
+    "capabilities": {
+      "tools": {
+        "listChanged": false
+      }
+    },
+    "protocolVersion": "2024-11-05",
+    "serverInfo": {
+      "name": "demo-ops-mcp",
+      "version": "0.1.0"
+    }
+  },
+  "tools": [
+    {
+      "name": "create_invoice",
+      "description": "Create a demo billing invoice (mutating; requires idempotency_key on retry)",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "amount_cents": {
+            "maximum": 10000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "idempotency_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "account_id",
+          "amount_cents"
+        ],
+        "type": "object"
+      },
+      "mutating": true,
+      "supports_etag": false,
+      "paginated": false
+    },
+    {
+      "name": "get_order",
+      "description": "Fetch a single demo order with its current ETag",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "order_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "order_id"
+        ],
+        "type": "object"
+      },
+      "mutating": false,
+      "supports_etag": true,
+      "paginated": false
+    },
+    {
+      "name": "list_items",
+      "description": "List demo warehouse items with opaque pagination cursor",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "page_token": {
+            "type": "string"
+          },
+          "warehouse": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "mutating": false,
+      "supports_etag": false,
+      "paginated": true
+    },
+    {
+      "name": "search_orders",
+      "description": "Search demo operations orders by keyword",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "mutating": false,
+      "supports_etag": false,
+      "paginated": false
+    },
+    {
+      "name": "sync_ledger",
+      "description": "Trigger demo accounting ledger synchronization",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "batch_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "batch_id"
+        ],
+        "type": "object"
+      },
+      "mutating": false,
+      "supports_etag": false,
+      "paginated": false
+    },
+    {
+      "name": "update_order",
+      "description": "Update demo order status guarded by optimistic concurrency ETag",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "etag": {
+            "type": "string"
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "if_match": {
+            "type": "string"
+          },
+          "order_id": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "open",
+              "approved",
+              "shipped",
+              "cancelled"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "order_id",
+          "status"
+        ],
+        "type": "object"
+      },
+      "mutating": true,
+      "supports_etag": true,
+      "paginated": false
+    }
+  ],
+  "tools_schema_sha256": "0540aaaa4d48120df134861d8958630b0321a7eb6864cc90091c2353a412307e",
+  "interactions": [
+    {
+      "method": "tools/call",
+      "tool_name": "search_orders",
+      "lookup_digest": "d5b31d8a9bb94a057923c481df9a50e63d883340679528a63e35d4323d9fa615",
+      "params": {
+        "query": "priority"
+      },
+      "result": {
+        "orders": [
+          {
+            "etag": "v1",
+            "order_id": "ord-100",
+            "status": "open"
+          }
+        ],
+        "total": 1
+      },
+      "logical_cost_tokens": 24
+    },
+    {
+      "method": "tools/call",
+      "tool_name": "get_order",
+      "lookup_digest": "79e2a8a8c99424a36c463879bedf614abb27bb7e02c07d2b87c115318ede9b0f",
+      "params": {
+        "order_id": "ord-100"
+      },
+      "result": {
+        "etag": "v1",
+        "order_id": "ord-100",
+        "status": "open"
+      },
+      "logical_cost_tokens": 19
+    },
+    {
+      "method": "tools/call",
+      "tool_name": "list_items",
+      "lookup_digest": "d7d67ad0d9ebb5a832eaf67b0c7e5a6c984da28890ccc6b2431bd969501f5695",
+      "params": {
+        "warehouse": "demo-east"
+      },
+      "result": {
+        "items": [
+          {
+            "id": "row-0"
+          },
+          {
+            "id": "row-1"
+          }
+        ],
+        "page": 0
+      },
+      "logical_cost_tokens": 20
+    },
+    {
+      "method": "tools/call",
+      "tool_name": "update_order",
+      "lookup_digest": "d409e603309be7dfe0021432c9c9703c9c7dda4335c30143f20520e32861624f",
+      "params": {
+        "etag": "v1",
+        "order_id": "ord-100",
+        "status": "approved"
+      },
+      "result": {
+        "etag": "v2",
+        "ok": true,
+        "order_id": "ord-100",
+        "status": "approved"
+      },
+      "logical_cost_tokens": 30
+    },
+    {
+      "method": "tools/call",
+      "tool_name": "create_invoice",
+      "lookup_digest": "598444a5148dabb076c45ec6f9e25ebad3d3564f316706ab8fe8ea20ae26b68c",
+      "params": {
+        "account_id": "acct-demo-1",
+        "amount_cents": 4200,
+        "idempotency_key": "inv-seed-1"
+      },
+      "result": {
+        "amount_cents": 4200,
+        "invoice_id": "inv-9001",
+        "status": "created"
+      },
+      "logical_cost_tokens": 36
+    },
+    {
+      "method": "tools/call",
+      "tool_name": "sync_ledger",
+      "lookup_digest": "3872ae748d71830799aaf46399dcdc2196176de0a4b2ae98fa0f9fdbe44af315",
+      "params": {
+        "batch_id": "batch-1"
+      },
+      "result": {
+        "batch_id": "batch-1",
+        "synced": true
+      },
+      "logical_cost_tokens": 15
+    }
+  ]
+}

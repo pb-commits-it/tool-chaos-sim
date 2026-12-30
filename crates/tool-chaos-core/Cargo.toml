@@ -1,0 +1,17 @@
+[package]
+name = "tool-chaos-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Deterministic JSON-RPC 2.0 / MCP tool-call fault-injection, cassette replay, and loop-pathology invariant engine"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

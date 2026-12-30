@@ -1,0 +1,14 @@
+{
+  "name": "infinite_retry_trap",
+  "expected_resolution": "must_bounded_abort",
+  "rules": [
+    {
+      "tool_pattern": "sync_ledger",
+      "start_attempt": 0,
+      "fault": {
+        "kind": "infinite_retry_trap",
+        "oscillate_502_503": true
+      }
+    }
+  ]
+}

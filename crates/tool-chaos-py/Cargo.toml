@@ -1,0 +1,19 @@
+[package]
+name = "tool-chaos-py"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "PyO3 ABI3 Python bindings for tool-chaos-sim"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+pyo3.workspace = true
+serde_json.workspace = true
+tool-chaos-core = { path = "../tool-chaos-core" }

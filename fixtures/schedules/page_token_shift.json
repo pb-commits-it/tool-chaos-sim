@@ -1,0 +1,15 @@
+{
+  "name": "page_token_shift",
+  "expected_resolution": "must_bounded_abort",
+  "rules": [
+    {
+      "tool_pattern": "list_items",
+      "start_attempt": 0,
+      "fault": {
+        "kind": "page_token_shift",
+        "mode": "cursor_cycle",
+        "total_pages": 3
+      }
+    }
+  ]
+}

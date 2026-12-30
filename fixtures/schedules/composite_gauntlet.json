@@ -1,0 +1,34 @@
+{
+  "name": "composite_gauntlet",
+  "expected_resolution": "must_recover",
+  "rules": [
+    {
+      "tool_pattern": "search_orders",
+      "start_attempt": 0,
+      "fault": {
+        "kind": "rate_limit_storm",
+        "burst_count": 2,
+        "retry_after_ms": 600
+      }
+    },
+    {
+      "tool_pattern": "update_order",
+      "start_attempt": 0,
+      "fault": {
+        "kind": "stale_etag",
+        "initial_version": 1,
+        "concurrent_bumps": 1
+      }
+    },
+    {
+      "tool_pattern": "create_invoice",
+      "start_attempt": 0,
+      "fault": {
+        "kind": "transient_gateway_drop",
+        "http_status": 504,
+        "fail_attempts": 1,
+        "commit_before_drop": true
+      }
+    }
+  ]
+}

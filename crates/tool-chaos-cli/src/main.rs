@@ -1,0 +1,668 @@
+//! CLI entrypoint for `tool-chaos-sim`.
+
+#![forbid(unsafe_code)]
+
+use clap::{Parser, Subcommand, ValueEnum};
+use std::io::{self, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+use tool_chaos_core::cassette::Cassette;
+use tool_chaos_core::fault::{ExpectedResolution, FaultSchedule};
+use tool_chaos_core::invariants::InvariantConfig;
+use tool_chaos_core::metrics::SuiteRuntimeMode;
+use tool_chaos_core::proxy::sse::{SseLiveProxyConfig, SseProxyConfig, SseProxyHandle};
+use tool_chaos_core::proxy::stdio::{
+    run_stdio_proxy, run_stdio_record, run_stdio_replay, StdioProxyOptions,
+};
+use tool_chaos_core::session::ChaosSession;
+use tool_chaos_core::suite::{demo_ops_cassette, run_chaos_suite, SuiteConfig};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "tool-chaos-sim",
+    version,
+    about = "Deterministic MCP and tool-call fault-injection, cassette replay, and loop-pathology harness"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum RuntimeArg {
+    Resilient,
+    Naive,
+    Compare,
+}
+
+impl From<RuntimeArg> for SuiteRuntimeMode {
+    fn from(value: RuntimeArg) -> Self {
+        match value {
+            RuntimeArg::Resilient => Self::Resilient,
+            RuntimeArg::Naive => Self::Naive,
+            RuntimeArg::Compare => Self::Compare,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Run the deterministic seeded chaos scenario suite and emit coverage & amplification metrics.
+    Suite {
+        /// Number of seeded chaos scenarios to run per runtime.
+        #[arg(long, default_value_t = 500)]
+        scenarios: usize,
+        /// Deterministic 64-bit PRNG seed.
+        #[arg(long, default_value_t = 20_261_223)]
+        seed: u64,
+        /// Runtime(s) to evaluate.
+        #[arg(long, value_enum, default_value_t = RuntimeArg::Compare)]
+        runtime: RuntimeArg,
+        /// Optional path to write the full JSON report.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Omit wall-clock timing fields for byte-identical deterministic JSON output.
+        #[arg(long)]
+        omit_timing: bool,
+        /// Include per-scenario detail entries in the JSON output.
+        #[arg(long)]
+        details: bool,
+        /// Maximum allowed steps per scenario.
+        #[arg(long, default_value_t = 20)]
+        max_steps: u32,
+        /// Token budget ceiling per scenario.
+        #[arg(long, default_value_t = 10_000)]
+        token_budget: u64,
+        /// Maximum retry amplification ratio (`attempts / baseline`).
+        #[arg(long, default_value_t = 6.0)]
+        max_retry_amplification: f64,
+        /// Exit non-zero if the resilient runtime has any failing scenario.
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Validate a Cassette v1 file, verify its canonical `tools_schema_sha256`, and print a summary.
+    Inspect {
+        /// Path to a Cassette v1 JSON file.
+        #[arg(long)]
+        cassette: PathBuf,
+    },
+    /// Export the built-in demo operations Cassette v1 JSON file.
+    ExportDemoCassette {
+        /// Output path for the demo cassette JSON file.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Record an upstream MCP server (`stdio` or loopback `sse`) into a Cassette v1 file.
+    Record {
+        #[command(subcommand)]
+        transport: RecordTransport,
+    },
+    /// Replay a Cassette v1 file offline ($0 API spend) with seeded fault injection & invariants.
+    Replay {
+        #[command(subcommand)]
+        transport: ReplayTransport,
+    },
+    /// Interpose live on an upstream MCP server with seeded fault injection & invariant tracking.
+    Proxy {
+        #[command(subcommand)]
+        transport: ProxyTransport,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RecordTransport {
+    /// Record an upstream MCP stdio command (`-- <cmd> [args...]`).
+    Stdio {
+        /// Output Cassette v1 JSON path.
+        #[arg(long)]
+        cassette: PathBuf,
+        /// Upstream MCP server command and arguments.
+        #[arg(required = true, trailing_var_arg = true)]
+        upstream: Vec<String>,
+    },
+    /// Record an upstream HTTP/SSE MCP server on a loopback listen address.
+    Sse {
+        /// Loopback listen address (`127.0.0.1:<port>` or `[::1]:<port>`).
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        listen: String,
+        /// Upstream HTTP MCP endpoint URL (`http://127.0.0.1:...`).
+        #[arg(long)]
+        upstream: String,
+        /// Explicitly allow non-loopback upstream HTTP targets.
+        #[arg(long)]
+        allow_remote_upstream: bool,
+        /// Output Cassette v1 JSON path.
+        #[arg(long)]
+        cassette: PathBuf,
+        /// Optional auto-shutdown duration in seconds (for scripted runs).
+        #[arg(long)]
+        duration_secs: Option<u64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ReplayTransport {
+    /// Serve offline cassette + seeded fault schedule over JSON-RPC 2.0 stdio.
+    Stdio {
+        /// Input Cassette v1 JSON path.
+        #[arg(long)]
+        cassette: PathBuf,
+        /// Optional FaultSchedule JSON path (defaults to healthy pass-through).
+        #[arg(long)]
+        schedule: Option<PathBuf>,
+        /// Deterministic 64-bit PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Maximum allowed tool-call steps.
+        #[arg(long, default_value_t = 20)]
+        max_steps: u32,
+        /// Token budget ceiling.
+        #[arg(long, default_value_t = 10_000)]
+        token_budget: u64,
+        /// Maximum retry amplification ratio (`attempts / baseline`).
+        #[arg(long, default_value_t = 6.0)]
+        max_retry_amplification: f64,
+        /// Baseline healthy tool calls for retry-amplification reporting.
+        #[arg(long, default_value_t = 1)]
+        baseline_calls: u32,
+        /// Optional JSON path for session invariant & coverage report.
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// Exit non-zero if any chaos invariant is violated.
+        #[arg(long)]
+        enforce_invariants: bool,
+    },
+    /// Serve offline cassette + seeded fault schedule over loopback HTTP+SSE (`/sse`, `/message`, `/mcp`).
+    Sse {
+        /// Loopback listen address (`127.0.0.1:<port>` or `[::1]:<port>`).
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        listen: String,
+        /// Input Cassette v1 JSON path.
+        #[arg(long)]
+        cassette: PathBuf,
+        /// Optional FaultSchedule JSON path.
+        #[arg(long)]
+        schedule: Option<PathBuf>,
+        /// Deterministic 64-bit PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Maximum allowed tool-call steps.
+        #[arg(long, default_value_t = 20)]
+        max_steps: u32,
+        /// Token budget ceiling.
+        #[arg(long, default_value_t = 10_000)]
+        token_budget: u64,
+        /// Maximum retry amplification ratio (`attempts / baseline`).
+        #[arg(long, default_value_t = 6.0)]
+        max_retry_amplification: f64,
+        /// Baseline healthy tool calls.
+        #[arg(long, default_value_t = 1)]
+        baseline_calls: u32,
+        /// Optional JSON path for session invariant & coverage report.
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// Exit non-zero if any chaos invariant is violated on shutdown.
+        #[arg(long)]
+        enforce_invariants: bool,
+        /// Optional auto-shutdown duration in seconds.
+        #[arg(long)]
+        duration_secs: Option<u64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProxyTransport {
+    /// Live interposing MCP stdio fault proxy (`-- <cmd> [args...]`).
+    Stdio {
+        /// Optional FaultSchedule JSON path.
+        #[arg(long)]
+        schedule: Option<PathBuf>,
+        /// Deterministic 64-bit PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Optional output Cassette v1 JSON path.
+        #[arg(long)]
+        cassette: Option<PathBuf>,
+        /// Optional session report output JSON path.
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// Exit non-zero if any invariant is violated.
+        #[arg(long)]
+        enforce_invariants: bool,
+        /// Maximum allowed tool-call steps.
+        #[arg(long, default_value_t = 20)]
+        max_steps: u32,
+        /// Token budget ceiling.
+        #[arg(long, default_value_t = 10_000)]
+        token_budget: u64,
+        /// Maximum retry amplification ratio (`attempts / baseline`).
+        #[arg(long, default_value_t = 6.0)]
+        max_retry_amplification: f64,
+        /// Baseline healthy tool calls for retry-amplification checks.
+        #[arg(long, default_value_t = 1)]
+        baseline_calls: u32,
+        /// Upstream MCP server command and arguments.
+        #[arg(required = true, trailing_var_arg = true)]
+        upstream: Vec<String>,
+    },
+    /// Live interposing loopback HTTP+SSE fault proxy.
+    Sse {
+        /// Loopback listen address (`127.0.0.1:<port>` or `[::1]:<port>`).
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        listen: String,
+        /// Upstream HTTP MCP endpoint URL (`http://127.0.0.1:...`).
+        #[arg(long)]
+        upstream: String,
+        /// Explicitly allow non-loopback upstream HTTP targets.
+        #[arg(long)]
+        allow_remote_upstream: bool,
+        /// Optional FaultSchedule JSON path.
+        #[arg(long)]
+        schedule: Option<PathBuf>,
+        /// Deterministic 64-bit PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Optional output Cassette v1 JSON path.
+        #[arg(long)]
+        cassette: Option<PathBuf>,
+        /// Optional session report output JSON path.
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// Exit non-zero if any invariant is violated on shutdown.
+        #[arg(long)]
+        enforce_invariants: bool,
+        /// Maximum allowed tool-call steps.
+        #[arg(long, default_value_t = 20)]
+        max_steps: u32,
+        /// Token budget ceiling.
+        #[arg(long, default_value_t = 10_000)]
+        token_budget: u64,
+        /// Maximum retry amplification ratio (`attempts / baseline`).
+        #[arg(long, default_value_t = 6.0)]
+        max_retry_amplification: f64,
+        /// Baseline healthy tool calls for retry-amplification checks.
+        #[arg(long, default_value_t = 1)]
+        baseline_calls: u32,
+        /// Optional auto-shutdown duration in seconds.
+        #[arg(long)]
+        duration_secs: Option<u64>,
+    },
+}
+
+fn load_schedule(path: Option<&Path>) -> Result<FaultSchedule, String> {
+    match path {
+        Some(p) => {
+            let raw = std::fs::read_to_string(p)
+                .map_err(|e| format!("failed to read schedule {}: {e}", p.display()))?;
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("failed to parse schedule {}: {e}", p.display()))
+        }
+        None => Ok(FaultSchedule::named(
+            "passthrough",
+            vec![],
+            ExpectedResolution::MustRecover,
+        )),
+    }
+}
+
+fn wait_for_duration_or_eof(duration_secs: Option<u64>) {
+    if let Some(secs) = duration_secs {
+        std::thread::sleep(Duration::from_secs(secs));
+    } else {
+        let mut buf = Vec::new();
+        let _ = io::Read::read_to_end(&mut io::stdin().lock(), &mut buf);
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(code) => code,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode, String> {
+    match cli.command {
+        Commands::Suite {
+            scenarios,
+            seed,
+            runtime,
+            output,
+            omit_timing,
+            details,
+            max_steps,
+            token_budget,
+            max_retry_amplification,
+            strict,
+        } => {
+            let inv = InvariantConfig {
+                max_steps,
+                token_budget,
+                max_retry_amplification,
+                ..InvariantConfig::default()
+            };
+
+            let cfg = SuiteConfig {
+                scenarios,
+                seed,
+                runtime_mode: runtime.into(),
+                invariants: inv,
+                include_scenario_details: details,
+            };
+
+            let mut report = run_chaos_suite(&cfg);
+            if omit_timing {
+                report.omit_timing();
+            }
+
+            if let Some(ref path) = output {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to create output dir: {e}"))?;
+                    }
+                }
+                let json = serde_json::to_string_pretty(&report)
+                    .map_err(|e| format!("serialize suite report: {e}"))?;
+                std::fs::write(path, json).map_err(|e| format!("write {}: {e}", path.display()))?;
+            }
+
+            println!(
+                "tool-chaos-sim suite | scenarios={} seed={} sha256={} coverage={}/{} ({:.2}%){}",
+                report.scenario_count,
+                report.seed,
+                &report.deterministic_sha256[..16],
+                report.combined_coverage.covered_count,
+                report.combined_coverage.reachable_count,
+                report.combined_coverage.coverage_pct,
+                report
+                    .elapsed_ms
+                    .map_or_else(String::new, |ms| format!(" elapsed={ms}ms"))
+            );
+            if let Some(ref r) = report.resilient {
+                println!(
+                    "  resilient: {}/{} passed ({:.2}%) | amp p50={:.2}x p95={:.2}x max={:.2}x | dup_writes={} retry_after_viol={}",
+                    r.passed_scenarios,
+                    r.total_scenarios,
+                    r.pass_rate_pct,
+                    r.retry_amplification.p50,
+                    r.retry_amplification.p95,
+                    r.retry_amplification.max,
+                    r.duplicate_side_effects,
+                    r.retry_after_violations
+                );
+            }
+            if let Some(ref n) = report.naive {
+                println!(
+                    "  naive:     {}/{} passed ({:.2}%) | amp p50={:.2}x p95={:.2}x max={:.2}x | dup_writes={} retry_after_viol={}",
+                    n.passed_scenarios,
+                    n.total_scenarios,
+                    n.pass_rate_pct,
+                    n.retry_amplification.p50,
+                    n.retry_amplification.p95,
+                    n.retry_amplification.max,
+                    n.duplicate_side_effects,
+                    n.retry_after_violations
+                );
+            }
+
+            if strict {
+                if let Some(ref r) = report.resilient {
+                    if r.failed_scenarios > 0 {
+                        return Ok(ExitCode::from(2));
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Inspect { cassette } => {
+            let loaded = Cassette::load_from_path(&cassette)
+                .map_err(|e| format!("failed to load cassette {}: {e}", cassette.display()))?;
+            let summary = serde_json::json!({
+                "schema_version": loaded.schema_version,
+                "transport": loaded.transport,
+                "tool_count": loaded.tools.len(),
+                "tools": loaded.tools.iter().map(|t| &t.name).collect::<Vec<_>>(),
+                "interaction_count": loaded.interactions.len(),
+                "tools_schema_sha256": loaded.tools_schema_sha256,
+                "schema_overhead_tokens": loaded.schema_overhead_tokens(),
+                "verified": true
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&summary)
+                    .map_err(|e| format!("serialize inspect summary: {e}"))?
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::ExportDemoCassette { output } => {
+            let demo = demo_ops_cassette();
+            demo.save_to_path(&output)
+                .map_err(|e| format!("save demo cassette {}: {e}", output.display()))?;
+            println!(
+                "exported demo cassette to {} (tools_schema_sha256={})",
+                output.display(),
+                demo.tools_schema_sha256
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Record { transport } => match transport {
+            RecordTransport::Stdio { cassette, upstream } => {
+                let reader = BufReader::new(io::stdin());
+                let stdout = io::stdout();
+                let mut writer = stdout.lock();
+                run_stdio_record(reader, &mut writer, &upstream, &cassette)
+                    .map_err(|e| e.to_string())?;
+                Ok(ExitCode::SUCCESS)
+            }
+            RecordTransport::Sse {
+                listen,
+                upstream,
+                allow_remote_upstream,
+                cassette,
+                duration_secs,
+            } => {
+                let handle = SseProxyHandle::start_record(
+                    &listen,
+                    &upstream,
+                    allow_remote_upstream,
+                    cassette,
+                )
+                .map_err(|e| e.to_string())?;
+                eprintln!(
+                    "tool-chaos-sim record sse listening on http://{}",
+                    handle.addr()
+                );
+                wait_for_duration_or_eof(duration_secs);
+                handle.shutdown_checked().map_err(|e| e.to_string())?;
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        Commands::Replay { transport } => match transport {
+            ReplayTransport::Stdio {
+                cassette,
+                schedule,
+                seed,
+                max_steps,
+                token_budget,
+                max_retry_amplification,
+                baseline_calls,
+                report,
+                enforce_invariants,
+            } => {
+                let loaded = Cassette::load_from_path(&cassette)
+                    .map_err(|e| format!("load cassette: {e}"))?;
+                let sched = load_schedule(schedule.as_deref())?;
+                let inv = InvariantConfig {
+                    max_steps,
+                    token_budget,
+                    max_retry_amplification,
+                    ..InvariantConfig::default()
+                };
+                let mut session = ChaosSession::new(loaded, sched, seed, inv, baseline_calls);
+                let stdin = io::stdin();
+                let mut reader = BufReader::new(stdin.lock());
+                let stdout = io::stdout();
+                let mut writer = stdout.lock();
+                match run_stdio_replay(
+                    &mut reader,
+                    &mut writer,
+                    &mut session,
+                    report.as_deref(),
+                    enforce_invariants,
+                ) {
+                    Ok(_) => Ok(ExitCode::SUCCESS),
+                    Err(tool_chaos_core::proxy::ProxyError::InvariantViolation(n)) => {
+                        eprintln!("chaos invariant enforcement failed ({n} violation(s))");
+                        Ok(ExitCode::from(2))
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            ReplayTransport::Sse {
+                listen,
+                cassette,
+                schedule,
+                seed,
+                max_steps,
+                token_budget,
+                max_retry_amplification,
+                baseline_calls,
+                report,
+                enforce_invariants,
+                duration_secs,
+            } => {
+                let loaded = Cassette::load_from_path(&cassette)
+                    .map_err(|e| format!("load cassette: {e}"))?;
+                let sched = load_schedule(schedule.as_deref())?;
+                let inv = InvariantConfig {
+                    max_steps,
+                    token_budget,
+                    max_retry_amplification,
+                    ..InvariantConfig::default()
+                };
+                let mut handle = SseProxyHandle::start_replay(SseProxyConfig {
+                    listen_addr: listen,
+                    cassette: loaded,
+                    schedule: sched,
+                    seed,
+                    invariants: inv,
+                    baseline_healthy_calls: baseline_calls,
+                })
+                .map_err(|e| e.to_string())?;
+                handle.set_report_out(report);
+                eprintln!(
+                    "tool-chaos-sim replay sse listening on http://{}",
+                    handle.addr()
+                );
+                wait_for_duration_or_eof(duration_secs);
+                let rep = handle.shutdown_checked().map_err(|e| e.to_string())?;
+                if enforce_invariants && !rep.passed {
+                    eprintln!(
+                        "chaos invariant enforcement failed ({} violation(s))",
+                        rep.violations.len()
+                    );
+                    return Ok(ExitCode::from(2));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        Commands::Proxy { transport } => match transport {
+            ProxyTransport::Stdio {
+                schedule,
+                seed,
+                cassette,
+                report,
+                enforce_invariants,
+                max_steps,
+                token_budget,
+                max_retry_amplification,
+                baseline_calls,
+                upstream,
+            } => {
+                let sched = load_schedule(schedule.as_deref())?;
+                let inv = InvariantConfig {
+                    max_steps,
+                    token_budget,
+                    max_retry_amplification,
+                    ..InvariantConfig::default()
+                };
+                let reader = BufReader::new(io::stdin());
+                let stdout = io::stdout();
+                let mut writer = stdout.lock();
+                let opts = StdioProxyOptions {
+                    upstream_cmd: &upstream,
+                    schedule: sched,
+                    seed,
+                    invariants: inv,
+                    baseline_healthy_calls: baseline_calls,
+                    cassette_out: cassette.as_deref(),
+                    report_out: report.as_deref(),
+                    enforce_invariants,
+                };
+                match run_stdio_proxy(reader, &mut writer, opts) {
+                    Ok(_) => Ok(ExitCode::SUCCESS),
+                    Err(tool_chaos_core::proxy::ProxyError::InvariantViolation(n)) => {
+                        eprintln!("chaos invariant enforcement failed ({n} violation(s))");
+                        Ok(ExitCode::from(2))
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            ProxyTransport::Sse {
+                listen,
+                upstream,
+                allow_remote_upstream,
+                schedule,
+                seed,
+                cassette,
+                report,
+                enforce_invariants,
+                max_steps,
+                token_budget,
+                max_retry_amplification,
+                baseline_calls,
+                duration_secs,
+            } => {
+                let sched = load_schedule(schedule.as_deref())?;
+                let inv = InvariantConfig {
+                    max_steps,
+                    token_budget,
+                    max_retry_amplification,
+                    ..InvariantConfig::default()
+                };
+                let handle = SseProxyHandle::start_live_proxy(SseLiveProxyConfig {
+                    listen_addr: listen,
+                    upstream_url: upstream,
+                    allow_remote_upstream,
+                    schedule: sched,
+                    seed,
+                    invariants: inv,
+                    baseline_healthy_calls: baseline_calls,
+                    cassette_out: cassette,
+                    report_out: report,
+                })
+                .map_err(|e| e.to_string())?;
+                eprintln!(
+                    "tool-chaos-sim proxy sse listening on http://{}",
+                    handle.addr()
+                );
+                wait_for_duration_or_eof(duration_secs);
+                let rep = handle.shutdown_checked().map_err(|e| e.to_string())?;
+                if enforce_invariants && !rep.passed {
+                    eprintln!(
+                        "chaos invariant enforcement failed ({} violation(s))",
+                        rep.violations.len()
+                    );
+                    return Ok(ExitCode::from(2));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+    }
+}

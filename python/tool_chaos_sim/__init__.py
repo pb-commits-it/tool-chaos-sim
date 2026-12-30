@@ -1,0 +1,203 @@
+"""Deterministic MCP and tool-call fault-injection & loop-pathology harness."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from tool_chaos_sim import _native
+from tool_chaos_sim.proxy import SseChaosProxy, StdioChaosProxy, post_mcp_json
+
+__all__ = [
+    "ChaosInvariantError",
+    "ChaosSession",
+    "SseChaosProxy",
+    "StdioChaosProxy",
+    "assert_chaos_invariants",
+    "demo_ops_cassette",
+    "evaluate_python_runtime",
+    "generate_scenarios",
+    "load_cassette",
+    "post_mcp_json",
+    "run_suite",
+]
+
+
+class ChaosInvariantError(AssertionError):
+    """Raised when a chaos session or scenario violates one or more loop invariants."""
+
+    def __init__(self, report: dict[str, Any]) -> None:
+        self.report = report
+        violations = report.get("violations", [])
+        super().__init__(
+            f"chaos invariants violated ({len(violations)} violation(s)): {violations}"
+        )
+
+
+def assert_chaos_invariants(report: dict[str, Any]) -> None:
+    """Assert that a session or scenario report passed all configured invariants."""
+    if not report.get("passed", False):
+        raise ChaosInvariantError(report)
+
+
+def demo_ops_cassette() -> dict[str, Any]:
+    """Return the built-in verified demo operations Cassette v1 dictionary."""
+    return json.loads(_native.demo_ops_cassette_json())
+
+
+def load_cassette(path: str | Path) -> dict[str, Any]:
+    """Load and cryptographically verify a Cassette v1 file's `tools_schema_sha256`."""
+    return json.loads(_native.load_and_verify_cassette_json(str(path)))
+
+
+def generate_scenarios(count: int = 500, seed: int = 20_261_223) -> list[dict[str, Any]]:
+    """Generate deterministic seeded chaos scenarios across all 6 fault families + composite."""
+    return json.loads(_native.generate_scenarios_json(count, seed))
+
+
+def run_suite(
+    scenarios: int = 500,
+    seed: int = 20_261_223,
+    runtime: str = "compare",
+    omit_timing: bool = False,
+    include_details: bool = False,
+    max_steps: int = 20,
+    token_budget: int = 10_000,
+) -> dict[str, Any]:
+    """Run the Rust deterministic seeded chaos suite and return parsed metrics JSON."""
+    raw = _native.run_suite_json(
+        scenarios,
+        seed,
+        runtime,
+        omit_timing,
+        include_details,
+        max_steps,
+        token_budget,
+    )
+    return json.loads(raw)
+
+
+class ChaosSession:
+    """In-process deterministic chaos session backed by the Rust `tool-chaos-core` engine."""
+
+    def __init__(
+        self,
+        cassette: dict[str, Any],
+        schedule: dict[str, Any],
+        seed: int = 42,
+        max_steps: int = 20,
+        token_budget: int = 10_000,
+        baseline_calls: int = 1,
+        max_retry_amplification: float = 6.0,
+    ) -> None:
+        self._inner = _native.ChaosSession(
+            json.dumps(cassette),
+            json.dumps(schedule),
+            seed,
+            max_steps,
+            token_budget,
+            baseline_calls,
+            max_retry_amplification,
+        )
+
+    @property
+    def steps(self) -> int:
+        return int(self._inner.steps)
+
+    @property
+    def tokens_used(self) -> int:
+        return int(self._inner.tokens_used)
+
+    @property
+    def duplicate_side_effects(self) -> int:
+        return int(self._inner.duplicate_side_effects)
+
+    @property
+    def retry_after_violations(self) -> int:
+        return int(self._inner.retry_after_violations)
+
+    def handle_request(self, request: dict[str, Any], now_ms: int = 0) -> dict[str, Any]:
+        """Dispatch a full JSON-RPC 2.0 MCP request through the offline session."""
+        return json.loads(self._inner.handle_request_json(json.dumps(request), now_ms))
+
+    def call_tool(
+        self,
+        request_id: int,
+        tool_name: str,
+        arguments: dict[str, Any],
+        now_ms: int = 0,
+    ) -> dict[str, Any]:
+        """Invoke a single `tools/call` step at deterministic timestamp `now_ms`."""
+        return json.loads(
+            self._inner.call_tool_json(request_id, tool_name, json.dumps(arguments), now_ms)
+        )
+
+    def finalize_for_task(
+        self,
+        scenario_id: str,
+        family: str,
+        runtime_name: str,
+        task: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Finalize end-of-scenario invariants using engine-verified task completion evidence."""
+        return json.loads(
+            self._inner.finalize_for_task_json(
+                scenario_id,
+                family,
+                runtime_name,
+                json.dumps(task),
+            )
+        )
+
+    def report(self) -> dict[str, Any]:
+        """Return the current `SessionReport` dictionary (with amplification ceiling enforced)."""
+        return json.loads(self._inner.report_json())
+
+
+def _baseline_calls_for_task(task: dict[str, Any]) -> int:
+    kind = task.get("task")
+    if kind == "paginated_scan":
+        return max(1, int(task.get("expected_pages", 1)))
+    if kind == "composite_workflow":
+        return 3
+    return 1
+
+
+def evaluate_python_runtime(
+    runtime_name: str,
+    runtime_fn: Callable[[dict[str, Any], ChaosSession], Any],
+    cassette: dict[str, Any],
+    scenarios: list[dict[str, Any]],
+    max_steps: int = 20,
+    token_budget: int = 10_000,
+    max_retry_amplification: float = 6.0,
+) -> list[dict[str, Any]]:
+    """Evaluate a custom Python agent runtime across generated deterministic chaos scenarios.
+
+    Task completion and bounded-abort resolution are verified strictly by the Rust engine from
+    observed session tool calls rather than trusting any return value from `runtime_fn`.
+    """
+    reports: list[dict[str, Any]] = []
+    for sc in scenarios:
+        task = sc["task"]
+        baseline = _baseline_calls_for_task(task)
+        session = ChaosSession(
+            cassette=cassette,
+            schedule=sc["schedule"],
+            seed=int(sc["seed"]),
+            max_steps=max_steps,
+            token_budget=token_budget,
+            baseline_calls=baseline,
+            max_retry_amplification=max_retry_amplification,
+        )
+        runtime_fn(task, session)
+        rep = session.finalize_for_task(
+            scenario_id=str(sc["scenario_id"]),
+            family=str(sc["family"]),
+            runtime_name=runtime_name,
+            task=task,
+        )
+        reports.append(rep)
+    return reports

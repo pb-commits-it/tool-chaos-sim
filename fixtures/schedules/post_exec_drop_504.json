@@ -1,0 +1,16 @@
+{
+  "name": "post_exec_drop_504",
+  "expected_resolution": "must_recover",
+  "rules": [
+    {
+      "tool_pattern": "create_invoice",
+      "start_attempt": 0,
+      "fault": {
+        "kind": "transient_gateway_drop",
+        "http_status": 504,
+        "fail_attempts": 1,
+        "commit_before_drop": true
+      }
+    }
+  ]
+}

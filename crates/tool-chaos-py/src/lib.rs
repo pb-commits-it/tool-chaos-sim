@@ -1,0 +1,390 @@
+//! PyO3 `abi3-py312` native extension exposing `tool-chaos-core` directly to Python 3.12+.
+
+#![forbid(unsafe_code)]
+
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use serde_json::{json, Value};
+use std::io::{BufReader, Cursor};
+use std::path::Path;
+use tool_chaos_core::cassette::Cassette;
+use tool_chaos_core::fault::{FaultSchedule, FaultState};
+use tool_chaos_core::invariants::InvariantConfig;
+use tool_chaos_core::metrics::SuiteRuntimeMode;
+use tool_chaos_core::protocol::{JsonRpcId, JsonRpcMessage};
+use tool_chaos_core::proxy::sse::{SseProxyConfig, SseProxyHandle};
+use tool_chaos_core::proxy::stdio::{run_stdio_record, run_stdio_replay};
+use tool_chaos_core::runtime::ScenarioTask;
+use tool_chaos_core::session::{ChaosSession, SessionDispatch};
+use tool_chaos_core::suite::{demo_ops_cassette, generate_scenarios, run_chaos_suite, SuiteConfig};
+
+fn parse_runtime_mode(mode: &str) -> PyResult<SuiteRuntimeMode> {
+    match mode {
+        "resilient" => Ok(SuiteRuntimeMode::Resilient),
+        "naive" => Ok(SuiteRuntimeMode::Naive),
+        "compare" => Ok(SuiteRuntimeMode::Compare),
+        other => Err(PyValueError::new_err(format!(
+            "invalid runtime mode `{other}` (expected resilient|naive|compare)"
+        ))),
+    }
+}
+
+fn dispatch_to_json(disp: SessionDispatch) -> PyResult<String> {
+    let val = match disp {
+        SessionDispatch::JsonRpc {
+            http_status,
+            retry_after_ms,
+            etag,
+            response,
+            fault_state,
+        } => json!({
+            "kind": "jsonrpc",
+            "http_status": http_status,
+            "retry_after_ms": retry_after_ms,
+            "etag": etag,
+            "response": response,
+            "fault_state": fault_state,
+        }),
+        SessionDispatch::TruncatedRaw {
+            http_status,
+            raw_payload,
+            cut,
+            eof_drop,
+        } => json!({
+            "kind": "truncated_raw",
+            "http_status": http_status,
+            "raw_payload": raw_payload,
+            "cut": cut,
+            "eof_drop": eof_drop,
+            "fault_state": FaultState::TruncatedPayload,
+        }),
+    };
+    serde_json::to_string(&val).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (scenarios=500, seed=20_261_223, runtime="compare", omit_timing=false, include_details=false, max_steps=20, token_budget=10_000))]
+#[allow(clippy::too_many_arguments)]
+fn run_suite_json(
+    py: Python<'_>,
+    scenarios: usize,
+    seed: u64,
+    runtime: &str,
+    omit_timing: bool,
+    include_details: bool,
+    max_steps: u32,
+    token_budget: u64,
+) -> PyResult<String> {
+    let runtime_mode = parse_runtime_mode(runtime)?;
+    let cfg = SuiteConfig {
+        scenarios,
+        seed,
+        runtime_mode,
+        invariants: InvariantConfig {
+            max_steps,
+            token_budget,
+            ..InvariantConfig::default()
+        },
+        include_scenario_details: include_details,
+    };
+
+    let mut report = py.detach(|| run_chaos_suite(&cfg));
+    if omit_timing {
+        report.omit_timing();
+    }
+    serde_json::to_string(&report).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+fn demo_ops_cassette_json() -> PyResult<String> {
+    serde_json::to_string(&demo_ops_cassette()).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+fn load_and_verify_cassette_json(path: &str) -> PyResult<String> {
+    let cassette = Cassette::load_from_path(Path::new(path))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    serde_json::to_string(&cassette).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (count=500, seed=20_261_223))]
+fn generate_scenarios_json(count: usize, seed: u64) -> PyResult<String> {
+    let scenarios = generate_scenarios(count, seed);
+    serde_json::to_string(&scenarios).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyclass(name = "ChaosSession")]
+struct PyChaosSession {
+    inner: ChaosSession,
+}
+
+#[pymethods]
+impl PyChaosSession {
+    #[new]
+    #[pyo3(signature = (cassette_json, schedule_json, seed=42, max_steps=20, token_budget=10_000, baseline_calls=1, max_retry_amplification=6.0))]
+    fn new(
+        cassette_json: &str,
+        schedule_json: &str,
+        seed: u64,
+        max_steps: u32,
+        token_budget: u64,
+        baseline_calls: u32,
+        max_retry_amplification: f64,
+    ) -> PyResult<Self> {
+        let cassette: Cassette = serde_json::from_str(cassette_json)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        cassette
+            .verify_schema_fingerprint()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let schedule: FaultSchedule = serde_json::from_str(schedule_json)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let inv = InvariantConfig {
+            max_steps,
+            token_budget,
+            max_retry_amplification,
+            ..InvariantConfig::default()
+        };
+        let baseline = baseline_calls.max(1);
+        Ok(Self {
+            inner: ChaosSession::new(cassette, schedule, seed, inv, baseline),
+        })
+    }
+
+    fn handle_request_json(&mut self, request_json: &str, now_ms: u64) -> PyResult<String> {
+        let msg = JsonRpcMessage::parse_line(request_json)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        match msg {
+            JsonRpcMessage::Request(req) => {
+                dispatch_to_json(self.inner.handle_request(&req, now_ms))
+            }
+            JsonRpcMessage::Notification(_) => Ok(r#"{"kind":"notification_ack"}"#.to_string()),
+            JsonRpcMessage::Response(_) => Err(PyValueError::new_err(
+                "expected JSON-RPC request or notification",
+            )),
+        }
+    }
+
+    fn call_tool_json(
+        &mut self,
+        id: i64,
+        tool_name: &str,
+        args_json: &str,
+        now_ms: u64,
+    ) -> PyResult<String> {
+        let args: Value =
+            serde_json::from_str(args_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let disp = self
+            .inner
+            .call_tool(JsonRpcId::Number(id), tool_name, &args, now_ms);
+        dispatch_to_json(disp)
+    }
+
+    fn finalize_for_task_json(
+        &mut self,
+        scenario_id: &str,
+        family: &str,
+        runtime_name: &str,
+        task_json: &str,
+    ) -> PyResult<String> {
+        let task: ScenarioTask =
+            serde_json::from_str(task_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let rep = self
+            .inner
+            .finalize_for_task(scenario_id, family, runtime_name, &task);
+        serde_json::to_string(&rep).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    fn report_json(&mut self) -> PyResult<String> {
+        serde_json::to_string(&self.inner.build_session_report())
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    #[getter]
+    fn steps(&self) -> u32 {
+        self.inner.invariants().steps()
+    }
+
+    #[getter]
+    fn tokens_used(&self) -> u64 {
+        self.inner.invariants().tokens_used()
+    }
+
+    #[getter]
+    fn duplicate_side_effects(&self) -> u32 {
+        self.inner.invariants().duplicate_side_effects()
+    }
+
+    #[getter]
+    fn retry_after_violations(&self) -> u32 {
+        self.inner.invariants().retry_after_violations()
+    }
+}
+
+#[pyclass(name = "SseReplayProxy")]
+struct PySseReplayProxy {
+    handle: Option<SseProxyHandle>,
+    addr: String,
+}
+
+#[pymethods]
+impl PySseReplayProxy {
+    #[new]
+    #[pyo3(signature = (cassette_json, schedule_json, listen_addr="127.0.0.1:0", seed=42, max_steps=20, token_budget=10_000, baseline_calls=1, max_retry_amplification=6.0))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        cassette_json: &str,
+        schedule_json: &str,
+        listen_addr: &str,
+        seed: u64,
+        max_steps: u32,
+        token_budget: u64,
+        baseline_calls: u32,
+        max_retry_amplification: f64,
+    ) -> PyResult<Self> {
+        let cassette: Cassette = serde_json::from_str(cassette_json)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        cassette
+            .verify_schema_fingerprint()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let schedule: FaultSchedule = serde_json::from_str(schedule_json)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let inv = InvariantConfig {
+            max_steps,
+            token_budget,
+            max_retry_amplification,
+            ..InvariantConfig::default()
+        };
+        let handle = SseProxyHandle::start_replay(SseProxyConfig {
+            listen_addr: listen_addr.to_string(),
+            cassette,
+            schedule,
+            seed,
+            invariants: inv,
+            baseline_healthy_calls: baseline_calls.max(1),
+        })
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let addr = handle.addr().to_string();
+        Ok(Self {
+            handle: Some(handle),
+            addr,
+        })
+    }
+
+    #[getter]
+    fn addr(&self) -> &str {
+        &self.addr
+    }
+
+    fn snapshot_report_json(&self) -> PyResult<String> {
+        let Some(ref h) = self.handle else {
+            return Err(PyRuntimeError::new_err("proxy already shut down"));
+        };
+        serde_json::to_string(&h.snapshot_report())
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    fn shutdown_json(&mut self, py: Python<'_>) -> PyResult<String> {
+        let Some(h) = self.handle.take() else {
+            return Err(PyRuntimeError::new_err("proxy already shut down"));
+        };
+        let rep = py
+            .detach(|| h.shutdown_checked())
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        serde_json::to_string(&rep).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (lines, cassette_json, schedule_json, seed=42, max_steps=20, token_budget=10_000, baseline_calls=1, enforce_invariants=false, max_retry_amplification=6.0))]
+#[allow(clippy::too_many_arguments)]
+fn run_stdio_replay_batch(
+    py: Python<'_>,
+    lines: Vec<String>,
+    cassette_json: &str,
+    schedule_json: &str,
+    seed: u64,
+    max_steps: u32,
+    token_budget: u64,
+    baseline_calls: u32,
+    enforce_invariants: bool,
+    max_retry_amplification: f64,
+) -> PyResult<(Vec<String>, String)> {
+    let cassette: Cassette =
+        serde_json::from_str(cassette_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    cassette
+        .verify_schema_fingerprint()
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let schedule: FaultSchedule =
+        serde_json::from_str(schedule_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let inv = InvariantConfig {
+        max_steps,
+        token_budget,
+        max_retry_amplification,
+        ..InvariantConfig::default()
+    };
+
+    let input = lines.join("\n") + "\n";
+    let (out_bytes, report) = py
+        .detach(move || {
+            let mut session =
+                ChaosSession::new(cassette, schedule, seed, inv, baseline_calls.max(1));
+            let mut reader = BufReader::new(Cursor::new(input.as_bytes()));
+            let mut out = Vec::new();
+            let rep = run_stdio_replay(
+                &mut reader,
+                &mut out,
+                &mut session,
+                None,
+                enforce_invariants,
+            )?;
+            Ok::<_, tool_chaos_core::proxy::ProxyError>((out, rep))
+        })
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+
+    let out_str =
+        String::from_utf8(out_bytes).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let out_lines: Vec<String> = out_str.lines().map(ToOwned::to_owned).collect();
+    let rep_json =
+        serde_json::to_string(&report).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    Ok((out_lines, rep_json))
+}
+
+#[pyfunction]
+fn run_stdio_record_cmd(
+    py: Python<'_>,
+    lines: Vec<String>,
+    upstream_cmd: Vec<String>,
+    cassette_out: &str,
+) -> PyResult<(Vec<String>, String)> {
+    let input = lines.join("\n") + "\n";
+    let out_path = cassette_out.to_string();
+    let (out_bytes, cassette) = py
+        .detach(move || {
+            let reader = BufReader::new(Cursor::new(input.into_bytes()));
+            let mut out = Vec::new();
+            let cas = run_stdio_record(reader, &mut out, &upstream_cmd, Path::new(&out_path))?;
+            Ok::<_, tool_chaos_core::proxy::ProxyError>((out, cas))
+        })
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+
+    let out_str =
+        String::from_utf8(out_bytes).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let out_lines: Vec<String> = out_str.lines().map(ToOwned::to_owned).collect();
+    let cas_json =
+        serde_json::to_string(&cassette).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    Ok((out_lines, cas_json))
+}
+
+#[pymodule]
+fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(run_suite_json, m)?)?;
+    m.add_function(wrap_pyfunction!(demo_ops_cassette_json, m)?)?;
+    m.add_function(wrap_pyfunction!(load_and_verify_cassette_json, m)?)?;
+    m.add_function(wrap_pyfunction!(generate_scenarios_json, m)?)?;
+    m.add_function(wrap_pyfunction!(run_stdio_replay_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(run_stdio_record_cmd, m)?)?;
+    m.add_class::<PyChaosSession>()?;
+    m.add_class::<PySseReplayProxy>()?;
+    Ok(())
+}

@@ -1,0 +1,15 @@
+{
+  "name": "stale_etag_occ",
+  "expected_resolution": "must_recover",
+  "rules": [
+    {
+      "tool_pattern": "update_order",
+      "start_attempt": 0,
+      "fault": {
+        "kind": "stale_etag",
+        "initial_version": 1,
+        "concurrent_bumps": 1
+      }
+    }
+  ]
+}

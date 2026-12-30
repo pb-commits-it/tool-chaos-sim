@@ -1,0 +1,36 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "tool-chaos-sim"
+version = "0.1.0"
+description = "Deterministic MCP and tool-call fault-injection, cassette replay, and loop-pathology harness"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = []
+
+[project.entry-points.pytest11]
+tool_chaos_sim = "tool_chaos_sim.pytest_plugin"
+
+[dependency-groups]
+dev = [
+    "fonttools[woff]==4.69.1",
+    "maturin>=1.8,<2.0",
+    "pytest>=8.3,<10.0",
+    "ruff>=0.9,<1.0",
+]
+
+[tool.maturin]
+manifest-path = "crates/tool-chaos-py/Cargo.toml"
+python-source = "python"
+module-name = "tool_chaos_sim._native"
+strip = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]

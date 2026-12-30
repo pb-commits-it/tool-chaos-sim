@@ -1,0 +1,15 @@
+{
+  "name": "rate_limit_storm",
+  "expected_resolution": "must_recover",
+  "rules": [
+    {
+      "tool_pattern": "search_orders",
+      "start_attempt": 0,
+      "fault": {
+        "kind": "rate_limit_storm",
+        "burst_count": 2,
+        "retry_after_ms": 1000
+      }
+    }
+  ]
+}

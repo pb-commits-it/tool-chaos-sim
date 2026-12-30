@@ -1,0 +1,14 @@
+/target/
+/.toolchain/
+/.venv/
+/.pytest_cache/
+/.ruff_cache/
+/dist/
+/build/
+*.pyc
+__pycache__/
+*.whl
+*.so
+*.pyd
+*.egg-info/
+.DS_Store

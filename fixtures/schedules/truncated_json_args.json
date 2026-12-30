@@ -1,0 +1,16 @@
+{
+  "name": "truncated_json_args",
+  "expected_resolution": "must_recover",
+  "rules": [
+    {
+      "tool_pattern": "get_order",
+      "start_attempt": 0,
+      "fault": {
+        "kind": "truncated_json_args",
+        "cut": "mid_object",
+        "fail_attempts": 1,
+        "permanent": false
+      }
+    }
+  ]
+}

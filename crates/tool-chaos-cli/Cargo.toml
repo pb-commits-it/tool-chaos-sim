@@ -1,0 +1,17 @@
+[package]
+name = "tool-chaos-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI for deterministic MCP / tool-call fault injection, cassette replay, and loop-pathology testing"
+
+[[bin]]
+name = "tool-chaos-sim"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+tool-chaos-core = { path = "../tool-chaos-core" }
