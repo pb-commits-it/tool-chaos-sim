@@ -13,6 +13,7 @@ pub mod proxy;
 pub mod rng;
 pub mod runtime;
 pub mod session;
+pub mod shrink;
 pub mod suite;
 
 /// Crate version string.

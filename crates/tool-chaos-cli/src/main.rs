@@ -17,6 +17,10 @@ use tool_chaos_core::proxy::stdio::{
     run_stdio_proxy, run_stdio_record, run_stdio_replay, StdioProxyOptions,
 };
 use tool_chaos_core::session::ChaosSession;
+use tool_chaos_core::shrink::{
+    build_minimized_cassette, diff_cassettes, load_bounded_json, shrink_trace, ShrinkConfig,
+    ShrinkPredicate, TraceCall,
+};
 use tool_chaos_core::suite::{demo_ops_cassette, run_chaos_suite, SuiteConfig};
 
 #[derive(Debug, Parser)]
@@ -132,6 +136,57 @@ enum Commands {
         /// Exit with code 2 if the resilient DAG runtime fails any scenario.
         #[arg(long)]
         strict: bool,
+    },
+    /// Compute a semantic schema and interaction diff between two Cassette v1 files.
+    Diff {
+        /// Path to the baseline (left) Cassette v1 JSON file.
+        #[arg(long)]
+        left: PathBuf,
+        /// Path to the candidate (right) Cassette v1 JSON file.
+        #[arg(long)]
+        right: PathBuf,
+        /// Optional path to write the diff JSON report.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Exit with code 2 if one or more breaking schema changes are detected.
+        #[arg(long)]
+        fail_on_breaking: bool,
+    },
+    /// Shrink a failing tool-call trace into a 1-minimal reproducer using bounded ddmin.
+    Shrink {
+        /// Path to the verified Cassette v1 JSON file.
+        #[arg(long)]
+        cassette: PathBuf,
+        /// Path to a JSON array of TraceCall entries (bounded <= 4 MiB).
+        #[arg(long)]
+        trace: PathBuf,
+        /// Path to a FaultSchedule JSON file (bounded <= 4 MiB).
+        #[arg(long)]
+        schedule: PathBuf,
+        /// Deterministic 64-bit PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Failure predicate (`any`, `same-signature`, or a snake-case violation kind tag).
+        #[arg(long, default_value = "same-signature")]
+        predicate: String,
+        /// Maximum candidate evaluations across ddmin and 1-minimality verification (1..=10000).
+        #[arg(long, default_value_t = 500)]
+        max_evaluations: usize,
+        /// Maximum allowed tool-call steps per evaluation.
+        #[arg(long, default_value_t = 20)]
+        max_steps: u32,
+        /// Token budget ceiling per evaluation.
+        #[arg(long, default_value_t = 10_000)]
+        token_budget: u64,
+        /// Baseline healthy tool calls for retry-amplification checks.
+        #[arg(long, default_value_t = 1)]
+        baseline_calls: u32,
+        /// Optional path to write the ShrinkResult JSON artifact.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Optional path to write a minimized Cassette v1 retaining only referenced interactions.
+        #[arg(long)]
+        minimized_cassette: Option<PathBuf>,
     },
 }
 
@@ -771,6 +826,107 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     return Ok(ExitCode::from(2));
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Diff {
+            left,
+            right,
+            output,
+            fail_on_breaking,
+        } => {
+            let left_cas = Cassette::load_from_path(&left)
+                .map_err(|e| format!("failed to load left cassette {}: {e}", left.display()))?;
+            let right_cas = Cassette::load_from_path(&right)
+                .map_err(|e| format!("failed to load right cassette {}: {e}", right.display()))?;
+            let diff = diff_cassettes(&left_cas, &right_cas);
+            let json = serde_json::to_string_pretty(&diff)
+                .map_err(|e| format!("serialize cassette diff: {e}"))?;
+            if let Some(ref path) = output {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to create output dir: {e}"))?;
+                    }
+                }
+                std::fs::write(path, &json)
+                    .map_err(|e| format!("write {}: {e}", path.display()))?;
+            } else {
+                println!("{json}");
+            }
+            if fail_on_breaking && diff.breaking_change_count > 0 {
+                eprintln!(
+                    "cassette diff detected {} breaking schema change(s)",
+                    diff.breaking_change_count
+                );
+                return Ok(ExitCode::from(2));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Shrink {
+            cassette,
+            trace,
+            schedule,
+            seed,
+            predicate,
+            max_evaluations,
+            max_steps,
+            token_budget,
+            baseline_calls,
+            output,
+            minimized_cassette,
+        } => {
+            let loaded_cas = Cassette::load_from_path(&cassette)
+                .map_err(|e| format!("failed to load cassette {}: {e}", cassette.display()))?;
+            let calls: Vec<TraceCall> = load_bounded_json(&trace)
+                .map_err(|e| format!("failed to load trace {}: {e}", trace.display()))?;
+            let sched: FaultSchedule = load_bounded_json(&schedule)
+                .map_err(|e| format!("failed to load schedule {}: {e}", schedule.display()))?;
+            let cfg = ShrinkConfig {
+                seed,
+                predicate: ShrinkPredicate::parse(&predicate),
+                max_evaluations,
+                invariants: InvariantConfig {
+                    max_steps,
+                    token_budget,
+                    ..InvariantConfig::default()
+                },
+                baseline_healthy_calls: baseline_calls.max(1),
+            };
+            let result = shrink_trace(&loaded_cas, &sched, &calls, &cfg)
+                .map_err(|e| format!("trace shrink failed: {e}"))?;
+
+            if let Some(ref min_cas_path) = minimized_cassette {
+                let min_cas = build_minimized_cassette(&loaded_cas, &result.minimal_sequence);
+                min_cas.save_to_path(min_cas_path).map_err(|e| {
+                    format!(
+                        "failed to save minimized cassette {}: {e}",
+                        min_cas_path.display()
+                    )
+                })?;
+            }
+
+            let json = serde_json::to_string_pretty(&result)
+                .map_err(|e| format!("serialize shrink result: {e}"))?;
+            if let Some(ref path) = output {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to create output dir: {e}"))?;
+                    }
+                }
+                std::fs::write(path, &json)
+                    .map_err(|e| format!("write {}: {e}", path.display()))?;
+            }
+            println!(
+                "tool-chaos-sim shrink | original={} minimized={} reduction={:.2}% evals={} is_1_minimal={} budget_exhausted={} sha256={}",
+                result.original_len,
+                result.minimized_len,
+                result.reduction_ratio_pct,
+                result.evaluations,
+                result.is_1_minimal,
+                result.budget_exhausted,
+                &result.deterministic_sha256[..16]
+            );
             Ok(ExitCode::SUCCESS)
         }
     }

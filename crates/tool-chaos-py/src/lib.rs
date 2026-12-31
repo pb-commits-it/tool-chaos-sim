@@ -17,6 +17,10 @@ use tool_chaos_core::proxy::sse::{SseProxyConfig, SseProxyHandle};
 use tool_chaos_core::proxy::stdio::{run_stdio_record, run_stdio_replay};
 use tool_chaos_core::runtime::ScenarioTask;
 use tool_chaos_core::session::{ChaosSession, SessionDispatch};
+use tool_chaos_core::shrink::{
+    build_minimized_cassette, diff_cassettes, shrink_trace, ShrinkConfig, ShrinkPredicate,
+    TraceCall,
+};
 use tool_chaos_core::suite::{demo_ops_cassette, generate_scenarios, run_chaos_suite, SuiteConfig};
 
 fn parse_runtime_mode(mode: &str) -> PyResult<SuiteRuntimeMode> {
@@ -487,11 +491,86 @@ impl PyDagSession {
     }
 }
 
+#[pyfunction]
+fn diff_cassettes_json(left_json: &str, right_json: &str) -> PyResult<String> {
+    let left: Cassette =
+        serde_json::from_str(left_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let right: Cassette =
+        serde_json::from_str(right_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    left.verify_schema_fingerprint()
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    right
+        .verify_schema_fingerprint()
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let diff = diff_cassettes(&left, &right);
+    serde_json::to_string(&diff).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (cassette_json, trace_json, schedule_json, seed=42, predicate="same-signature", max_evaluations=500, max_steps=20, token_budget=10_000, baseline_calls=1))]
+#[allow(clippy::too_many_arguments)]
+fn shrink_trace_json(
+    py: Python<'_>,
+    cassette_json: &str,
+    trace_json: &str,
+    schedule_json: &str,
+    seed: u64,
+    predicate: &str,
+    max_evaluations: usize,
+    max_steps: u32,
+    token_budget: u64,
+    baseline_calls: u32,
+) -> PyResult<String> {
+    let cassette: Cassette =
+        serde_json::from_str(cassette_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    cassette
+        .verify_schema_fingerprint()
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let trace: Vec<TraceCall> =
+        serde_json::from_str(trace_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let schedule: FaultSchedule =
+        serde_json::from_str(schedule_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let cfg = ShrinkConfig {
+        seed,
+        predicate: ShrinkPredicate::parse(predicate),
+        max_evaluations,
+        invariants: InvariantConfig {
+            max_steps,
+            token_budget,
+            ..InvariantConfig::default()
+        },
+        baseline_healthy_calls: baseline_calls.max(1),
+    };
+    let result = py
+        .detach(|| shrink_trace(&cassette, &schedule, &trace, &cfg))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    serde_json::to_string(&result).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+fn build_minimized_cassette_json(
+    cassette_json: &str,
+    minimal_sequence_json: &str,
+) -> PyResult<String> {
+    let cassette: Cassette =
+        serde_json::from_str(cassette_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    cassette
+        .verify_schema_fingerprint()
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let seq: Vec<TraceCall> = serde_json::from_str(minimal_sequence_json)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let minimized = build_minimized_cassette(&cassette, &seq);
+    serde_json::to_string(&minimized).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_suite_json, m)?)?;
     m.add_function(wrap_pyfunction!(run_dag_suite_json, m)?)?;
     m.add_function(wrap_pyfunction!(validate_dag_spec_json, m)?)?;
+    m.add_function(wrap_pyfunction!(diff_cassettes_json, m)?)?;
+    m.add_function(wrap_pyfunction!(shrink_trace_json, m)?)?;
+    m.add_function(wrap_pyfunction!(build_minimized_cassette_json, m)?)?;
     m.add_function(wrap_pyfunction!(demo_ops_cassette_json, m)?)?;
     m.add_function(wrap_pyfunction!(load_and_verify_cassette_json, m)?)?;
     m.add_function(wrap_pyfunction!(generate_scenarios_json, m)?)?;

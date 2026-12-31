@@ -187,3 +187,133 @@ fn cli_dag_suite_is_deterministic_and_strict() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_diff_breaking_and_shrink_minimized_cassette_e2e() {
+    let bin = env!("CARGO_BIN_EXE_tool-chaos-sim");
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf();
+    let base_cassette = root.join("fixtures/cassettes/demo_ops_tools.json");
+    let schedule = root.join("fixtures/schedules/post_exec_drop_504.json");
+
+    let tmp = std::env::temp_dir().join(format!("tool-chaos-cli-shrink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    // 1. Build a breaking candidate cassette (remove sync_ledger, recompute fingerprint)
+    let mut cand: tool_chaos_core::cassette::Cassette =
+        tool_chaos_core::cassette::Cassette::load_from_path(&base_cassette).expect("load base");
+    cand.tools.retain(|t| t.name != "sync_ledger");
+    cand.tools_schema_sha256 = cand.compute_schema_sha256();
+    let cand_path = tmp.join("cand.json");
+    cand.save_to_path(&cand_path).expect("save cand");
+
+    let diff_out_path = tmp.join("diff.json");
+    let diff_out = Command::new(bin)
+        .args([
+            "diff",
+            "--left",
+            base_cassette.to_str().unwrap(),
+            "--right",
+            cand_path.to_str().unwrap(),
+            "--output",
+            diff_out_path.to_str().unwrap(),
+            "--fail-on-breaking",
+        ])
+        .output()
+        .expect("run diff");
+    assert_eq!(diff_out.status.code(), Some(2));
+    let diff_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&diff_out_path).expect("read diff"))
+            .expect("parse diff");
+    assert!(
+        diff_json["breaking_change_count"].as_u64().unwrap_or(0) > 0,
+        "exit 2 must accompany structured breaking_change_count > 0"
+    );
+
+    // 2. Shrink a 30-call noisy trace to 2 calls and emit a loadable minimized cassette
+    let mut trace_entries = Vec::new();
+    for i in 0..14 {
+        trace_entries.push(serde_json::json!({
+            "id": i + 1,
+            "tool": "search_orders",
+            "args": {"query": format!("q-{i}")},
+            "now_ms": i * 20
+        }));
+    }
+    trace_entries.push(serde_json::json!({
+        "id": 100,
+        "tool": "create_invoice",
+        "args": {"account_id": "acct-cli", "amount_cents": 4500, "idempotency_key": "k-a"},
+        "now_ms": 500
+    }));
+    for i in 0..14 {
+        trace_entries.push(serde_json::json!({
+            "id": 200 + i,
+            "tool": "get_order",
+            "args": {"order_id": format!("ord-{i}")},
+            "now_ms": 600 + i * 20
+        }));
+    }
+    trace_entries.push(serde_json::json!({
+        "id": 300,
+        "tool": "create_invoice",
+        "args": {"account_id": "acct-cli", "amount_cents": 4500, "idempotency_key": "k-b"},
+        "now_ms": 1000
+    }));
+    let trace_path = tmp.join("trace.json");
+    std::fs::write(
+        &trace_path,
+        serde_json::to_string_pretty(&trace_entries).unwrap(),
+    )
+    .expect("write trace");
+
+    let shrink_out_path = tmp.join("shrink.json");
+    let min_cas_path = tmp.join("min_cassette.json");
+    let shrink_out = Command::new(bin)
+        .args([
+            "shrink",
+            "--cassette",
+            base_cassette.to_str().unwrap(),
+            "--trace",
+            trace_path.to_str().unwrap(),
+            "--schedule",
+            schedule.to_str().unwrap(),
+            "--seed",
+            "42",
+            "--predicate",
+            "duplicate_side_effect",
+            "--max-evaluations",
+            "500",
+            "--max-steps",
+            "50",
+            "--output",
+            shrink_out_path.to_str().unwrap(),
+            "--minimized-cassette",
+            min_cas_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run shrink");
+    assert!(
+        shrink_out.status.success(),
+        "shrink failed: stderr={}",
+        String::from_utf8_lossy(&shrink_out.stderr)
+    );
+    let shrink_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&shrink_out_path).expect("read shrink"))
+            .expect("parse shrink");
+    assert_eq!(shrink_json["original_len"], 30);
+    assert_eq!(shrink_json["minimized_len"], 2);
+    assert_eq!(shrink_json["is_1_minimal"], true);
+    assert_eq!(shrink_json["budget_exhausted"], false);
+
+    // Minimized cassette must pass inspect / load_from_path cleanly
+    let loaded_min =
+        tool_chaos_core::cassette::Cassette::load_from_path(&min_cas_path).expect("load min");
+    assert_eq!(loaded_min.interactions.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

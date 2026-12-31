@@ -17,13 +17,16 @@ __all__ = [
     "SseChaosProxy",
     "StdioChaosProxy",
     "assert_chaos_invariants",
+    "build_minimized_cassette",
     "demo_ops_cassette",
+    "diff_cassettes",
     "evaluate_python_runtime",
     "generate_scenarios",
     "load_cassette",
     "post_mcp_json",
     "run_dag_suite",
     "run_suite",
+    "shrink_trace",
     "validate_dag_spec",
 ]
 
@@ -266,3 +269,48 @@ class DagSession:
     ) -> dict[str, Any]:
         """Finalize and return the structured `DagReport` dictionary."""
         return json.loads(self._inner.report_json(scenario_id, family, runtime_name))
+
+
+def diff_cassettes(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
+    """Compute a deterministic semantic schema and interaction diff between two cassettes."""
+    return json.loads(_native.diff_cassettes_json(json.dumps(left), json.dumps(right)))
+
+
+def shrink_trace(
+    cassette: dict[str, Any],
+    trace: list[dict[str, Any]],
+    schedule: dict[str, Any],
+    seed: int = 42,
+    predicate: str = "same-signature",
+    max_evaluations: int = 500,
+    max_steps: int = 20,
+    token_budget: int = 10_000,
+    baseline_calls: int = 1,
+) -> dict[str, Any]:
+    """Minimize a failing tool-call trace into a 1-minimal reproducer via bounded ddmin."""
+    return json.loads(
+        _native.shrink_trace_json(
+            json.dumps(cassette),
+            json.dumps(trace),
+            json.dumps(schedule),
+            seed,
+            predicate,
+            max_evaluations,
+            max_steps,
+            token_budget,
+            baseline_calls,
+        )
+    )
+
+
+def build_minimized_cassette(
+    cassette: dict[str, Any],
+    minimal_sequence: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build a verified Cassette v1 retaining only interactions resolved by `minimal_sequence`."""
+    return json.loads(
+        _native.build_minimized_cassette_json(
+            json.dumps(cassette),
+            json.dumps(minimal_sequence),
+        )
+    )
