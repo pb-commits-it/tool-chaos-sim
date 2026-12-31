@@ -16,6 +16,9 @@ use tool_chaos_core::proxy::sse::{SseLiveProxyConfig, SseProxyConfig, SseProxyHa
 use tool_chaos_core::proxy::stdio::{
     run_stdio_proxy, run_stdio_record, run_stdio_replay, StdioProxyOptions,
 };
+use tool_chaos_core::scorecard::{
+    build_scorecard, load_bounded_scorecard_json, render_junit_xml, render_sarif_2_1_0, GatePolicy,
+};
 use tool_chaos_core::session::ChaosSession;
 use tool_chaos_core::shrink::{
     build_minimized_cassette, diff_cassettes, load_bounded_json, shrink_trace, ShrinkConfig,
@@ -85,6 +88,12 @@ enum Commands {
         /// Optional path to write the full JSON report.
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Optional path to write a SARIF 2.1.0 JSON report.
+        #[arg(long)]
+        sarif: Option<PathBuf>,
+        /// Optional path to write an XML 1.0 JUnit report.
+        #[arg(long)]
+        junit: Option<PathBuf>,
         /// Omit wall-clock timing fields for byte-identical deterministic JSON output.
         #[arg(long)]
         omit_timing: bool,
@@ -223,6 +232,33 @@ enum Commands {
         /// Exit with code 2 if any probe fails for the resilient stream client.
         #[arg(long)]
         strict: bool,
+    },
+    /// Compute a weighted resilience scorecard, SARIF 2.1.0, and JUnit XML from a suite report.
+    Scorecard {
+        /// Path to a SuiteReport JSON file (bounded <= 16 MiB).
+        #[arg(long)]
+        input: PathBuf,
+        /// Runtime summary to evaluate (`resilient` or `naive`).
+        #[arg(long, default_value = "resilient")]
+        runtime: String,
+        /// Optional GatePolicy JSON file overriding default thresholds.
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Optional override for minimum required overall score (0..=100).
+        #[arg(long)]
+        min_score: Option<f64>,
+        /// Optional path to write the JSON scorecard artifact.
+        #[arg(long)]
+        json: Option<PathBuf>,
+        /// Optional path to write a SARIF 2.1.0 report.
+        #[arg(long)]
+        sarif: Option<PathBuf>,
+        /// Optional path to write an XML 1.0 JUnit report.
+        #[arg(long)]
+        junit: Option<PathBuf>,
+        /// Exit with code 2 if the quality gate fails.
+        #[arg(long)]
+        enforce_gate: bool,
     },
 }
 
@@ -449,6 +485,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             seed,
             runtime,
             output,
+            sarif,
+            junit,
             omit_timing,
             details,
             max_steps,
@@ -486,6 +524,37 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 let json = serde_json::to_string_pretty(&report)
                     .map_err(|e| format!("serialize suite report: {e}"))?;
                 std::fs::write(path, json).map_err(|e| format!("write {}: {e}", path.display()))?;
+            }
+            let export_rt = if report.resilient.is_some() {
+                "resilient"
+            } else {
+                "naive"
+            };
+            if let Some(ref sarif_path) = sarif {
+                let sarif_val = render_sarif_2_1_0(&report, export_rt)
+                    .map_err(|e| format!("render SARIF: {e}"))?;
+                if let Some(parent) = sarif_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to create sarif dir: {e}"))?;
+                    }
+                }
+                let sarif_text = serde_json::to_string_pretty(&sarif_val)
+                    .map_err(|e| format!("serialize SARIF: {e}"))?;
+                std::fs::write(sarif_path, sarif_text)
+                    .map_err(|e| format!("write {}: {e}", sarif_path.display()))?;
+            }
+            if let Some(ref junit_path) = junit {
+                let junit_xml = render_junit_xml(&report, export_rt)
+                    .map_err(|e| format!("render JUnit XML: {e}"))?;
+                if let Some(parent) = junit_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to create junit dir: {e}"))?;
+                    }
+                }
+                std::fs::write(junit_path, junit_xml)
+                    .map_err(|e| format!("write {}: {e}", junit_path.display()))?;
             }
 
             println!(
@@ -1001,6 +1070,91 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     "stream probe strict check failed ({} resilient probe failure(s))",
                     report.resilient_failed
                 );
+                return Ok(ExitCode::from(2));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Scorecard {
+            input,
+            runtime,
+            policy,
+            min_score,
+            json: json_out,
+            sarif,
+            junit,
+            enforce_gate,
+        } => {
+            let suite_report: tool_chaos_core::metrics::SuiteReport =
+                load_bounded_scorecard_json(&input)
+                    .map_err(|e| format!("load suite report {}: {e}", input.display()))?;
+            let mut gate_policy: GatePolicy = match policy {
+                Some(ref p) => load_bounded_scorecard_json(p)
+                    .map_err(|e| format!("load gate policy {}: {e}", p.display()))?,
+                None => GatePolicy::default(),
+            };
+            if let Some(ms) = min_score {
+                gate_policy.min_score = ms;
+            }
+
+            let scorecard = build_scorecard(&suite_report, &runtime, &gate_policy)
+                .map_err(|e| format!("build scorecard: {e}"))?;
+
+            if let Some(ref path) = json_out {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("create output dir: {e}"))?;
+                    }
+                }
+                let rendered = serde_json::to_string_pretty(&scorecard)
+                    .map_err(|e| format!("serialize scorecard: {e}"))?;
+                std::fs::write(path, rendered)
+                    .map_err(|e| format!("write {}: {e}", path.display()))?;
+            }
+            if let Some(ref sarif_path) = sarif {
+                let sarif_val = render_sarif_2_1_0(&suite_report, &runtime)
+                    .map_err(|e| format!("render SARIF: {e}"))?;
+                if let Some(parent) = sarif_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("create sarif dir: {e}"))?;
+                    }
+                }
+                let rendered = serde_json::to_string_pretty(&sarif_val)
+                    .map_err(|e| format!("serialize SARIF: {e}"))?;
+                std::fs::write(sarif_path, rendered)
+                    .map_err(|e| format!("write {}: {e}", sarif_path.display()))?;
+            }
+            if let Some(ref junit_path) = junit {
+                let junit_xml = render_junit_xml(&suite_report, &runtime)
+                    .map_err(|e| format!("render JUnit XML: {e}"))?;
+                if let Some(parent) = junit_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("create junit dir: {e}"))?;
+                    }
+                }
+                std::fs::write(junit_path, junit_xml)
+                    .map_err(|e| format!("write {}: {e}", junit_path.display()))?;
+            }
+
+            println!(
+                "tool-chaos-sim scorecard | runtime={} score={:.2} grade={} gate={} sha256={}",
+                scorecard.runtime,
+                scorecard.overall_score,
+                scorecard.grade,
+                if scorecard.gate.passed {
+                    "PASS"
+                } else {
+                    "FAIL"
+                },
+                &scorecard.deterministic_sha256[..16]
+            );
+
+            if enforce_gate && !scorecard.gate.passed {
+                for fail in &scorecard.gate.failures {
+                    eprintln!("gate failure [{}]: {}", fail.metric, fail.message);
+                }
                 return Ok(ExitCode::from(2));
             }
             Ok(ExitCode::SUCCESS)

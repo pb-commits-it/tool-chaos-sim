@@ -14,13 +14,18 @@ __all__ = [
     "ChaosInvariantError",
     "ChaosSession",
     "DagSession",
+    "ResilienceGateError",
     "SseChaosProxy",
     "StdioChaosProxy",
     "assert_chaos_invariants",
+    "assert_resilience_gate",
     "build_minimized_cassette",
+    "build_scorecard",
     "demo_ops_cassette",
     "diff_cassettes",
     "evaluate_python_runtime",
+    "export_junit_xml",
+    "export_sarif",
     "generate_scenarios",
     "load_cassette",
     "post_mcp_json",
@@ -324,3 +329,46 @@ def run_stream_probes(
 ) -> dict[str, Any]:
     """Run MCP streaming, cancellation, partial-frame, and correlation chaos probes."""
     return json.loads(_native.run_stream_probes_json(seed, transport, omit_timing))
+
+
+class ResilienceGateError(AssertionError):
+    """Raised when a weighted resilience scorecard fails its configured quality gate."""
+
+    def __init__(self, scorecard: dict[str, Any]) -> None:
+        self.scorecard = scorecard
+        failures = scorecard.get("gate", {}).get("failures", [])
+        super().__init__(
+            f"resilience quality gate failed ({len(failures)} failure(s)): {failures}"
+        )
+
+
+def build_scorecard(
+    suite_report: dict[str, Any],
+    runtime: str = "resilient",
+    policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a weighted JSON resilience scorecard and evaluate its quality gate."""
+    policy_json = json.dumps(policy) if policy is not None else None
+    return json.loads(_native.build_scorecard_json(json.dumps(suite_report), runtime, policy_json))
+
+
+def export_sarif(suite_report: dict[str, Any], runtime: str = "resilient") -> dict[str, Any]:
+    """Export a SARIF 2.1.0 report covering TCS001..TCS010 violations from a `SuiteReport`."""
+    return json.loads(_native.export_sarif_json(json.dumps(suite_report), runtime))
+
+
+def export_junit_xml(suite_report: dict[str, Any], runtime: str = "resilient") -> str:
+    """Export a well-formed UTF-8 XML 1.0 JUnit report from a `SuiteReport`."""
+    return str(_native.export_junit_xml(json.dumps(suite_report), runtime))
+
+
+def assert_resilience_gate(
+    suite_report: dict[str, Any],
+    runtime: str = "resilient",
+    policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate a suite report against `policy`, raising `ResilienceGateError` on failure."""
+    card = build_scorecard(suite_report, runtime=runtime, policy=policy)
+    if not card.get("gate", {}).get("passed", False):
+        raise ResilienceGateError(card)
+    return card

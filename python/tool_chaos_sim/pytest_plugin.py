@@ -45,3 +45,9 @@ def chaos_session_factory() -> Callable[..., tcs.ChaosSession]:
 def assert_chaos_invariants() -> Callable[[dict[str, Any]], None]:
     """Fixture returning the invariant assertion helper."""
     return tcs.assert_chaos_invariants
+
+
+@pytest.fixture
+def assert_resilience_gate() -> Callable[..., dict[str, Any]]:
+    """Fixture returning the weighted resilience quality-gate assertion helper."""
+    return tcs.assert_resilience_gate

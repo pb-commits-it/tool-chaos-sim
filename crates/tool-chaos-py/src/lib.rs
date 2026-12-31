@@ -11,11 +11,14 @@ use tool_chaos_core::cassette::Cassette;
 use tool_chaos_core::dag::{run_dag_suite_checked, DagConfig, DagSession, DagSpec};
 use tool_chaos_core::fault::{FaultSchedule, FaultState};
 use tool_chaos_core::invariants::InvariantConfig;
-use tool_chaos_core::metrics::SuiteRuntimeMode;
+use tool_chaos_core::metrics::{SuiteReport, SuiteRuntimeMode};
 use tool_chaos_core::protocol::{JsonRpcId, JsonRpcMessage};
 use tool_chaos_core::proxy::sse::{SseProxyConfig, SseProxyHandle, StreamChaosProfile};
 use tool_chaos_core::proxy::stdio::{run_stdio_record, run_stdio_replay};
 use tool_chaos_core::runtime::ScenarioTask;
+use tool_chaos_core::scorecard::{
+    build_scorecard, render_junit_xml, render_sarif_2_1_0, GatePolicy,
+};
 use tool_chaos_core::session::{ChaosSession, SessionDispatch};
 use tool_chaos_core::shrink::{
     build_minimized_cassette, diff_cassettes, shrink_trace, ShrinkConfig, ShrinkPredicate,
@@ -595,6 +598,42 @@ fn run_stream_probes_json(
     serde_json::to_string(&report).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
+#[pyfunction]
+#[pyo3(signature = (suite_report_json, runtime="resilient", policy_json=None))]
+fn build_scorecard_json(
+    suite_report_json: &str,
+    runtime: &str,
+    policy_json: Option<&str>,
+) -> PyResult<String> {
+    let report: SuiteReport = serde_json::from_str(suite_report_json)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let policy: GatePolicy = match policy_json {
+        Some(raw) => serde_json::from_str(raw).map_err(|e| PyValueError::new_err(e.to_string()))?,
+        None => GatePolicy::default(),
+    };
+    let card = build_scorecard(&report, runtime, &policy)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    serde_json::to_string(&card).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (suite_report_json, runtime="resilient"))]
+fn export_sarif_json(suite_report_json: &str, runtime: &str) -> PyResult<String> {
+    let report: SuiteReport = serde_json::from_str(suite_report_json)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let sarif =
+        render_sarif_2_1_0(&report, runtime).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    serde_json::to_string(&sarif).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (suite_report_json, runtime="resilient"))]
+fn export_junit_xml(suite_report_json: &str, runtime: &str) -> PyResult<String> {
+    let report: SuiteReport = serde_json::from_str(suite_report_json)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    render_junit_xml(&report, runtime).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_suite_json, m)?)?;
@@ -604,6 +643,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(shrink_trace_json, m)?)?;
     m.add_function(wrap_pyfunction!(build_minimized_cassette_json, m)?)?;
     m.add_function(wrap_pyfunction!(run_stream_probes_json, m)?)?;
+    m.add_function(wrap_pyfunction!(build_scorecard_json, m)?)?;
+    m.add_function(wrap_pyfunction!(export_sarif_json, m)?)?;
+    m.add_function(wrap_pyfunction!(export_junit_xml, m)?)?;
     m.add_function(wrap_pyfunction!(demo_ops_cassette_json, m)?)?;
     m.add_function(wrap_pyfunction!(load_and_verify_cassette_json, m)?)?;
     m.add_function(wrap_pyfunction!(generate_scenarios_json, m)?)?;

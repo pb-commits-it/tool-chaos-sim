@@ -12,6 +12,7 @@ pub mod protocol;
 pub mod proxy;
 pub mod rng;
 pub mod runtime;
+pub mod scorecard;
 pub mod session;
 pub mod shrink;
 pub mod stream_probe;

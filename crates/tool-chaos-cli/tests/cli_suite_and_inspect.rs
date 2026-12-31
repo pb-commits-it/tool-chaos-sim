@@ -317,3 +317,116 @@ fn cli_diff_breaking_and_shrink_minimized_cassette_e2e() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_scorecard_gate_sarif_and_junit_e2e() {
+    let bin = env!("CARGO_BIN_EXE_tool-chaos-sim");
+    let tmp = std::env::temp_dir().join(format!("tool-chaos-cli-scorecard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    let suite_path = tmp.join("suite.json");
+    let suite_sarif = tmp.join("suite.sarif.json");
+    let suite_junit = tmp.join("suite.junit.xml");
+    let res_card = tmp.join("resilient_card.json");
+    let naive_card = tmp.join("naive_card.json");
+    let naive_sarif = tmp.join("naive.sarif.json");
+    let naive_junit = tmp.join("naive.junit.xml");
+
+    let suite_out = Command::new(bin)
+        .args([
+            "suite",
+            "--scenarios",
+            "100",
+            "--seed",
+            "20261223",
+            "--runtime",
+            "compare",
+            "--details",
+            "--omit-timing",
+            "--strict",
+            "--output",
+            suite_path.to_str().unwrap(),
+            "--sarif",
+            suite_sarif.to_str().unwrap(),
+            "--junit",
+            suite_junit.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run suite with sarif/junit");
+    assert!(
+        suite_out.status.success(),
+        "suite failed: stderr={}",
+        String::from_utf8_lossy(&suite_out.stderr)
+    );
+    assert!(suite_sarif.is_file());
+    assert!(suite_junit.is_file());
+
+    // 1. Resilient passes default quality gate (rc == 0)
+    let pass_out = Command::new(bin)
+        .args([
+            "scorecard",
+            "--input",
+            suite_path.to_str().unwrap(),
+            "--runtime",
+            "resilient",
+            "--json",
+            res_card.to_str().unwrap(),
+            "--enforce-gate",
+        ])
+        .output()
+        .expect("run scorecard resilient");
+    assert!(
+        pass_out.status.success(),
+        "resilient scorecard gate should pass: stderr={}",
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    let pass_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&res_card).expect("read res_card"))
+            .expect("parse res_card");
+    assert_eq!(pass_json["grade"], "A");
+    assert_eq!(pass_json["gate"]["passed"], true);
+
+    // 2. Naive fails default quality gate (rc == 2 AND gate.passed == false in JSON!)
+    let fail_out = Command::new(bin)
+        .args([
+            "scorecard",
+            "--input",
+            suite_path.to_str().unwrap(),
+            "--runtime",
+            "naive",
+            "--json",
+            naive_card.to_str().unwrap(),
+            "--sarif",
+            naive_sarif.to_str().unwrap(),
+            "--junit",
+            naive_junit.to_str().unwrap(),
+            "--enforce-gate",
+        ])
+        .output()
+        .expect("run scorecard naive");
+    assert_eq!(fail_out.status.code(), Some(2));
+    let fail_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&naive_card).expect("read naive_card"))
+            .expect("parse naive_card");
+    assert_eq!(fail_json["gate"]["passed"], false);
+    assert!(
+        !fail_json["gate"]["failures"]
+            .as_array()
+            .expect("failures array")
+            .is_empty(),
+        "exit code 2 must accompany explicit gate failures, not CLI usage error"
+    );
+    let sarif_val: Value =
+        serde_json::from_str(&std::fs::read_to_string(&naive_sarif).expect("read sarif"))
+            .expect("parse sarif");
+    assert_eq!(sarif_val["version"], "2.1.0");
+    assert!(!sarif_val["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let junit_str = std::fs::read_to_string(&naive_junit).expect("read junit");
+    assert!(junit_str.contains("<failure type=\"TCS"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
