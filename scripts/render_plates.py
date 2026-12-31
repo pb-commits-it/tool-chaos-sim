@@ -147,7 +147,7 @@ def _t(
     )
 
 
-def render_architecture_plate(theme: Theme, release_label: str = "v0.1.0") -> str:
+def render_architecture_plate(theme: Theme, release_label: str = "v0.2.0") -> str:
     """Render the system interposition & fault-FSM blueprint SVG."""
     w, h = 1200, 620
     rev_text = f"REV {release_label.removeprefix('v')}"
@@ -371,7 +371,7 @@ def render_architecture_plate(theme: Theme, release_label: str = "v0.1.0") -> st
         )
     )
     transport_lines = [
-        "• stdio: 4 MiB cap + id match",
+        "• stdio/SSE cancel + EOF cut",
         "• Strict RFC 9112 HTTP/1.1",
         "• 64-worker cap · 64 SSE hub",
         "• 127.0.0.1 + Host/Origin 403",
@@ -409,10 +409,10 @@ def render_architecture_plate(theme: Theme, release_label: str = "v0.1.0") -> st
     )
     cassette_lines = [
         "• tools/list SHA-256 lock",
-        "• JSON-Schema subset check",
+        "• Diff + ddmin trace shrink",
         "• Volatile-key lookup norm",
-        "• Key/JWT/Bearer redactor",
-        "• Offline initialize + ping",
+        "• Depth-64 secret redactor",
+        "• Schema & fuzz validation",
     ]
     for idx, line in enumerate(cassette_lines):
         out.append(
@@ -450,7 +450,7 @@ def render_architecture_plate(theme: Theme, release_label: str = "v0.1.0") -> st
         "• Page-token shift / cycle",
         "• 412 Stale ETag OCC bumps",
         "• 504 Post-exec commit drop",
-        "• 502/503 Infinite retry trap",
+        "• DAG fan-out & causal gates",
     ]
     for idx, line in enumerate(fsm_lines):
         out.append(
@@ -488,7 +488,7 @@ def render_architecture_plate(theme: Theme, release_label: str = "v0.1.0") -> st
         "• Retry-After clock check",
         "• Cursor cycle & ETag thrash",
         "• 18-state transition matrix",
-        "• Retry-amp p50 / p95 / max",
+        "• SARIF 2.1, JUnit & score",
     ]
     for idx, line in enumerate(inv_lines):
         out.append(
@@ -657,7 +657,7 @@ def render_architecture_plate(theme: Theme, release_label: str = "v0.1.0") -> st
         _t(
             944,
             452,
-            "SHA-256 locked JSON reports",
+            "SHA-256 · SARIF · JUnit",
             family="Plate Mono",
             size=9.5,
             fill=theme.cyan,
@@ -1272,8 +1272,8 @@ def main() -> int:
     ap.add_argument("--suite-json", type=Path, required=True, help="Measured suite JSON output")
     ap.add_argument(
         "--release-label",
-        default="v0.1.0",
-        help="Release version label stamped on plates (default: v0.1.0)",
+        default="v0.2.0",
+        help="Release version label stamped on plates (default: v0.2.0)",
     )
     ap.add_argument(
         "--bench-json",

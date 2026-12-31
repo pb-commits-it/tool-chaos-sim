@@ -7,8 +7,28 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SELF_PATH = Path(__file__).resolve()
+
+STRICT_TOP_LEVEL_ALLOWLIST = frozenset(
+    {
+        ".gitignore",
+        "Cargo.lock",
+        "Cargo.toml",
+        "LICENSE",
+        "README.md",
+        "THIRD_PARTY_NOTICES.md",
+        "assets",
+        "crates",
+        "fixtures",
+        "pyproject.toml",
+        "python",
+        "scripts",
+        "uv.lock",
+    }
+)
 
 SKIP_DIRS = {
     ".git",
@@ -149,3 +169,52 @@ def test_docs_and_svgs_use_neutral_host_metadata() -> None:
                 hits.append(f"{rel_str}:{lineno}: {line.strip()}")
 
     assert not hits, "live host load-average snapshot found in docs/SVGs:\n" + "\n".join(hits)
+
+
+def _assert_strict_top_level_tree(root: Path) -> None:
+    observed = {entry.name for entry in root.iterdir() if entry.name != ".git"}
+    unexpected = sorted(observed - STRICT_TOP_LEVEL_ALLOWLIST)
+    missing = sorted(STRICT_TOP_LEVEL_ALLOWLIST - observed)
+    assert not unexpected and not missing, (
+        f"strict top-level tree mismatch (unexpected={unexpected}, missing={missing})"
+    )
+
+
+def test_strict_top_level_tree_allowlist() -> None:
+    """When TOOL_CHAOS_STRICT_TREE=1 is set, REPO_ROOT must match the exact 13-entry allowlist."""
+    if os.environ.get("TOOL_CHAOS_STRICT_TREE") != "1":
+        return
+    _assert_strict_top_level_tree(REPO_ROOT)
+
+
+def test_strict_top_level_tree_rejects_unexpected_entry(tmp_path: Path) -> None:
+    """Negative control proving strict top-level tree check fails closed on stray entries."""
+    dir_entries = {"assets", "crates", "fixtures", "python", "scripts"}
+    for name in STRICT_TOP_LEVEL_ALLOWLIST:
+        p = tmp_path / name
+        if name in dir_entries:
+            p.mkdir()
+        else:
+            p.write_text("", encoding="utf-8")
+
+    _assert_strict_top_level_tree(tmp_path)
+
+    for rogue_name, is_dir in (
+        ("rogue.txt", False),
+        (".pytest_cache", True),
+        ("docs", True),
+        (".github", True),
+    ):
+        rogue = tmp_path / rogue_name
+        if is_dir:
+            rogue.mkdir()
+        else:
+            rogue.write_text("unexpected", encoding="utf-8")
+        try:
+            with pytest.raises(AssertionError, match="strict top-level tree mismatch"):
+                _assert_strict_top_level_tree(tmp_path)
+        finally:
+            if is_dir:
+                rogue.rmdir()
+            else:
+                rogue.unlink()

@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Offline stdlib-only benchmark harness for tool-chaos-sim.
 
-Measures all five README / SVG timing rows locally without network access:
+Measures v0.1 and v0.2 README / SVG timing rows locally without network access:
   1. Rust CLI 500 scenarios (--runtime resilient)
   2. Rust CLI 500 scenarios (--runtime compare)
   3. Python native run_suite(500, runtime="compare")
   4. Custom Python runtime across 500 scenarios
   5. Loopback HTTP/MCP proxy round-trip (p50 / p95)
+  6. Rust CLI DAG 100 scenarios (--runtime compare)
+  7. Python ddmin trace shrink (30 calls -> 2 calls)
+  8. Python MCP stream/cancel probe suite (10 probes)
+  9. Python scorecard + SARIF 2.1.0 + JUnit XML export (500 detailed scenarios)
+ 10. Python adversarial fuzz suite (300 cases)
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ import os
 import platform
 import statistics
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -58,6 +64,17 @@ def _summarize_ms(samples_ms: list[float]) -> dict[str, Any]:
     }
 
 
+def _bench_cmd(cmd: list[str], trials: int) -> list[float]:
+    # Single warm-up run so executable pages are resident before timing.
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    samples: list[float] = []
+    for _ in range(trials):
+        t0 = time.perf_counter()
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        samples.append((time.perf_counter() - t0) * 1000.0)
+    return samples
+
+
 def _bench_cli(cli_bin: Path, scenarios: int, seed: int, runtime: str, trials: int) -> list[float]:
     cmd = [
         str(cli_bin),
@@ -70,14 +87,23 @@ def _bench_cli(cli_bin: Path, scenarios: int, seed: int, runtime: str, trials: i
         runtime,
         "--strict",
     ]
-    # Single warm-up run so executable pages are resident before timing.
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    samples: list[float] = []
-    for _ in range(trials):
-        t0 = time.perf_counter()
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        samples.append((time.perf_counter() - t0) * 1000.0)
-    return samples
+    return _bench_cmd(cmd, trials)
+
+
+def _bench_dag_cli(cli_bin: Path, seed: int, trials: int) -> list[float]:
+    cmd = [
+        str(cli_bin),
+        "dag",
+        "--scenarios",
+        "100",
+        "--seed",
+        str(seed),
+        "--runtime",
+        "compare",
+        "--omit-timing",
+        "--strict",
+    ]
+    return _bench_cmd(cmd, trials)
 
 
 def _python_resilient_agent(task: dict[str, Any], session: Any) -> None:
@@ -207,6 +233,34 @@ def _python_resilient_agent(task: dict[str, Any], session: Any) -> None:
         raise ValueError(f"unexpected task kind: {kind}")
 
 
+def _build_30_call_shrink_trace() -> list[dict[str, Any]]:
+    trace: list[dict[str, Any]] = [
+        {"id": i + 1, "tool": "search_orders", "args": {"query": f"n-{i}"}, "now_ms": i * 25}
+        for i in range(14)
+    ]
+    trace.append(
+        {
+            "id": 100,
+            "tool": "create_invoice",
+            "args": {"account_id": "acct-b", "amount_cents": 2500, "idempotency_key": "k-1"},
+            "now_ms": 500,
+        }
+    )
+    trace.extend(
+        {"id": 200 + i, "tool": "get_order", "args": {"order_id": f"ord-{i}"}, "now_ms": 600 + i}
+        for i in range(14)
+    )
+    trace.append(
+        {
+            "id": 300,
+            "tool": "create_invoice",
+            "args": {"account_id": "acct-b", "amount_cents": 2500, "idempotency_key": "k-2"},
+            "now_ms": 900,
+        }
+    )
+    return trace
+
+
 def _bench_python(scenarios: int, seed: int, trials: int, proxy_samples: int) -> dict[str, Any]:
     import tool_chaos_sim as tcs
     from tool_chaos_sim.proxy import SseChaosProxy, post_mcp_json
@@ -268,6 +322,86 @@ def _bench_python(scenarios: int, seed: int, trials: int, proxy_samples: int) ->
             if st != 200:
                 raise RuntimeError(f"proxy ping returned HTTP {st}")
 
+    # 7. ddmin trace shrink (30 -> 2)
+    shrink_sched = {
+        "name": "bench_504",
+        "expected_resolution": "must_recover",
+        "rules": [
+            {
+                "tool_pattern": "create_invoice",
+                "start_attempt": 0,
+                "fault": {
+                    "kind": "transient_gateway_drop",
+                    "http_status": 504,
+                    "fail_attempts": 1,
+                    "commit_before_drop": True,
+                },
+            }
+        ],
+    }
+    shrink_trace_in = _build_30_call_shrink_trace()
+    _ = tcs.shrink_trace(
+        cassette,
+        shrink_trace_in,
+        shrink_sched,
+        seed=42,
+        predicate="duplicate_side_effect",
+        max_steps=50,
+    )
+    shrink_samples: list[float] = []
+    for _ in range(trials):
+        t0 = time.perf_counter()
+        sres = tcs.shrink_trace(
+            cassette,
+            shrink_trace_in,
+            shrink_sched,
+            seed=42,
+            predicate="duplicate_side_effect",
+            max_steps=50,
+        )
+        shrink_samples.append((time.perf_counter() - t0) * 1000.0)
+        if sres["minimized_len"] != 2:
+            raise RuntimeError("shrink benchmark did not reduce 30-call trace to 2 calls")
+
+    # 8. Stream & cancellation probes (10 probes)
+    _ = tcs.run_stream_probes(seed=seed, transport="all", omit_timing=True)
+    probe_samples: list[float] = []
+    for _ in range(trials):
+        t0 = time.perf_counter()
+        prep = tcs.run_stream_probes(seed=seed, transport="all", omit_timing=True)
+        probe_samples.append((time.perf_counter() - t0) * 1000.0)
+        if prep["resilient_failed"] != 0:
+            raise RuntimeError("stream probe benchmark reported resilient failure")
+
+    # 9. Scorecard + SARIF 2.1.0 + JUnit XML export on detailed 500-scenario report
+    detailed_report = tcs.run_suite(
+        scenarios=scenarios,
+        seed=seed,
+        runtime="compare",
+        omit_timing=True,
+        include_details=True,
+    )
+    _ = tcs.build_scorecard(detailed_report, runtime="resilient")
+    scorecard_samples: list[float] = []
+    for _ in range(trials):
+        t0 = time.perf_counter()
+        card = tcs.build_scorecard(detailed_report, runtime="resilient")
+        _ = tcs.export_sarif(detailed_report, runtime="naive")
+        _ = tcs.export_junit_xml(detailed_report, runtime="naive")
+        scorecard_samples.append((time.perf_counter() - t0) * 1000.0)
+        if not card["gate"]["passed"]:
+            raise RuntimeError("scorecard benchmark failed default resilient gate")
+
+    # 10. Adversarial fuzz suite (300 cases)
+    _ = tcs.run_adversarial_fuzz(cases=300, seed=seed, category="all", omit_timing=True)
+    fuzz_samples: list[float] = []
+    for _ in range(trials):
+        t0 = time.perf_counter()
+        frep = tcs.run_adversarial_fuzz(cases=300, seed=seed, category="all", omit_timing=True)
+        fuzz_samples.append((time.perf_counter() - t0) * 1000.0)
+        if frep["failed_cases"] != 0:
+            raise RuntimeError("adversarial fuzz benchmark reported failing cases")
+
     return {
         "py_run_suite_compare_ms": _summarize_ms(native_samples),
         "py_custom_runtime_ms": _summarize_ms(custom_samples),
@@ -278,6 +412,10 @@ def _bench_python(scenarios: int, seed: int, trials: int, proxy_samples: int) ->
             "min_ms": round(min(rtt_samples), 2),
             "max_ms": round(max(rtt_samples), 2),
         },
+        "shrink_30_to_2_ms": _summarize_ms(shrink_samples),
+        "stream_probes_ms": _summarize_ms(probe_samples),
+        "scorecard_sarif_junit_ms": _summarize_ms(scorecard_samples),
+        "fuzz_300_ms": _summarize_ms(fuzz_samples),
     }
 
 
@@ -298,6 +436,11 @@ def main() -> int:
         default=100,
         help="Number of loopback SseChaosProxy round-trip samples",
     )
+    ap.add_argument(
+        "--enforce-budget",
+        action="store_true",
+        help="Opt-in idle-host budget check: fail if core 500-scenario medians reach >= 4000 ms",
+    )
     ap.add_argument("--output", type=Path, help="Optional path to write JSON benchmark artifact")
     args = ap.parse_args()
 
@@ -308,9 +451,9 @@ def main() -> int:
             "`cargo build --release` or pass --cli-bin"
         )
 
-    loadavg_1m = round(os.getloadavg()[0], 2) if hasattr(os, "getloadavg") else None
     cli_resilient = _bench_cli(cli_bin, args.scenarios, args.seed, "resilient", args.trials)
     cli_compare = _bench_cli(cli_bin, args.scenarios, args.seed, "compare", args.trials)
+    dag_compare = _bench_dag_cli(cli_bin, args.seed, args.trials)
     py_metrics = _bench_python(args.scenarios, args.seed, args.trials, args.proxy_samples)
 
     payload: dict[str, Any] = {
@@ -320,11 +463,11 @@ def main() -> int:
         "host": {
             "cpu_model": _detect_cpu_model(),
             "os": f"{platform.system()} {platform.machine()}",
-            "loadavg_1m": loadavg_1m,
             "gpu": "not measured",
         },
         "cli_resilient_ms": _summarize_ms(cli_resilient),
         "cli_compare_ms": _summarize_ms(cli_compare),
+        "dag_100_compare_ms": _summarize_ms(dag_compare),
         **py_metrics,
     }
 
@@ -334,6 +477,26 @@ def main() -> int:
         args.output.write_text(rendered, encoding="utf-8")
     else:
         print(rendered, end="")
+
+    if args.enforce_budget:
+        budget_rows = (
+            "cli_resilient_ms",
+            "cli_compare_ms",
+            "py_run_suite_compare_ms",
+            "py_custom_runtime_ms",
+        )
+        breaches = [
+            f"{row}={payload[row]['median_ms']}ms"
+            for row in budget_rows
+            if float(payload[row]["median_ms"]) >= 4000.0
+        ]
+        if breaches:
+            print(
+                "FAIL: benchmark budget (<4000ms) exceeded: " + ", ".join(breaches),
+                file=sys.stderr,
+            )
+            return 2
+
     return 0
 
 

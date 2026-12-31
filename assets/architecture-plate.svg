@@ -135,7 +135,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   <line x1="1100" y1="112" x2="1100" y2="528" stroke="#D5D0C5" stroke-width="0.6" stroke-dasharray="2 6"/>
   <text x="48.0" y="66.0" font-family="Instrument Serif" font-weight="400" font-size="30.0" fill="#1B1B22" text-anchor="start" data-max-width="760.0">Deterministic Tool-Call Fault-Injection &amp; Replay Architecture</text>
   <text x="48.0" y="92.0" font-family="Inter Tight" font-weight="400" font-size="13.5" fill="#4E4E5A" text-anchor="start" data-max-width="860.0">JSON-RPC 2.0 interposition across MCP stdio pipes and loopback HTTP+SSE with zero-spend offline replay</text>
-  <text x="1152.0" y="62.0" font-family="Plate Mono" font-weight="600" font-size="11.0" fill="#1F3FA8" text-anchor="end" letter-spacing="0.6" data-max-width="240.0">REV 0.1.0</text>
+  <text x="1152.0" y="62.0" font-family="Plate Mono" font-weight="600" font-size="11.0" fill="#1F3FA8" text-anchor="end" letter-spacing="0.6" data-max-width="240.0">REV 0.2.0</text>
   <text x="1152.0" y="82.0" font-family="Plate Mono" font-weight="400" font-size="10.5" fill="#4E4E5A" text-anchor="end" letter-spacing="0.5" data-max-width="260.0">LOOPBACK ONLY · $0 OFFLINE</text>
   <line x1="24" y1="108" x2="1176" y2="108" stroke="#BEB9AD" stroke-width="1"/>
   <rect x="48" y="148" width="224" height="332" rx="4" fill="#E5E2DA" stroke="#BEB9AD" stroke-width="1.2"/>
@@ -158,7 +158,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   <text x="352.0" y="158.0" font-family="Plate Mono" font-weight="600" font-size="10.5" fill="#1F3FA8" text-anchor="start" letter-spacing="0.6" data-max-width="496.0">02 / INTERPOSING CHAOS ENGINE (LOCAL LOOPBACK TRUST BOUNDARY)</text>
   <rect x="352" y="174" width="236" height="142" rx="3" fill="#EDEBE6" stroke="#BEB9AD" stroke-width="1"/>
   <text x="366.0" y="198.0" font-family="Inter Tight" font-weight="600" font-size="13.5" fill="#1B1B22" text-anchor="start" data-max-width="208.0">Protocol &amp; Transport Proxy</text>
-  <text x="366.0" y="222.0" font-family="Plate Mono" font-weight="400" font-size="10.0" fill="#4E4E5A" text-anchor="start" data-max-width="210.0">• stdio: 4 MiB cap + id match</text>
+  <text x="366.0" y="222.0" font-family="Plate Mono" font-weight="400" font-size="10.0" fill="#4E4E5A" text-anchor="start" data-max-width="210.0">• stdio/SSE cancel + EOF cut</text>
   <text x="366.0" y="241.0" font-family="Plate Mono" font-weight="400" font-size="10.0" fill="#4E4E5A" text-anchor="start" data-max-width="210.0">• Strict RFC 9112 HTTP/1.1</text>
   <text x="366.0" y="260.0" font-family="Plate Mono" font-weight="400" font-size="10.0" fill="#4E4E5A" text-anchor="start" data-max-width="210.0">• 64-worker cap · 64 SSE hub</text>
   <text x="366.0" y="279.0" font-family="Plate Mono" font-weight="400" font-size="10.0" fill="#4E4E5A" text-anchor="start" data-max-width="210.0">• 127.0.0.1 + Host/Origin 403</text>
@@ -166,10 +166,10 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   <rect x="608" y="174" width="240" height="142" rx="3" fill="#EDEBE6" stroke="#BEB9AD" stroke-width="1"/>
   <text x="622.0" y="198.0" font-family="Inter Tight" font-weight="600" font-size="13.5" fill="#1B1B22" text-anchor="start" data-max-width="212.0">Cassette v1 &amp; Schema Lock</text>
   <text x="622.0" y="222.0" font-family="Plate Mono" font-weight="400" font-size="10.0" fill="#4E4E5A" text-anchor="start" data-max-width="212.0">• tools/list SHA-256 lock</text>
-  <text x="622.0" y="241.0" font-family="Plate Mono" font-weight="400" font-size="10.0" fill="#4E4E5A" text-anchor="start" data-max-width="212.0">• JSON-Schema subset check</text>
+  <text x="622.0" y="241.0" font-family="Plate Mono" font-weight="400" font-size="10.0" fill="#4E4E5A" text-anchor="start" data-max-width="212.0">• Diff + ddmin trace shrink</text>
   <text x="622.0" y="260.0" font-family="Plate Mono" font-weight="400" font-size="10.0" fill="#4E4E5A" text-anchor="start" data-max-width="212.0">• Volatile-key lookup norm</text>
-  <text x="622.0" y="279.0" font-family="Plate Mono" font-weight="400" font-size="10.0" fill="#4E4E5A" text-anchor="start" data-max-width="212.0">• Key/JWT/Bearer redactor</text>
-  <text x="622.0" y="298.0" font-family="Plate Mono" font-weight="400" font-size="10.0" fill="#4E4E5A" text-anchor="start" data-max-width="212.0">• Offline initialize + ping</text>
+  <text x="622.0" y="279.0" font-family="Plate Mono" font-weight="400" font-size="10.0" fill="#4E4E5A" text-anchor="start" data-max-width="212.0">• Depth-64 secret redactor</text>
+  <text x="622.0" y="298.0" font-family="Plate Mono" font-weight="400" font-size="10.0" fill="#4E4E5A" text-anchor="start" data-max-width="212.0">• Schema &amp; fuzz validation</text>
   <rect x="352" y="334" width="236" height="152" rx="3" fill="#EDEBE6" stroke="#D8432A" stroke-width="1.2"/>
   <text x="366.0" y="358.0" font-family="Inter Tight" font-weight="600" font-size="13.5" fill="#A82D18" text-anchor="start" data-max-width="208.0">Seeded Fault State Machines</text>
   <text x="366.0" y="380.0" font-family="Plate Mono" font-weight="400" font-size="9.8" fill="#1B1B22" text-anchor="start" data-max-width="210.0">• 429 Retry-After storms</text>
@@ -177,7 +177,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   <text x="366.0" y="414.0" font-family="Plate Mono" font-weight="400" font-size="9.8" fill="#1B1B22" text-anchor="start" data-max-width="210.0">• Page-token shift / cycle</text>
   <text x="366.0" y="431.0" font-family="Plate Mono" font-weight="400" font-size="9.8" fill="#1B1B22" text-anchor="start" data-max-width="210.0">• 412 Stale ETag OCC bumps</text>
   <text x="366.0" y="448.0" font-family="Plate Mono" font-weight="400" font-size="9.8" fill="#1B1B22" text-anchor="start" data-max-width="210.0">• 504 Post-exec commit drop</text>
-  <text x="366.0" y="465.0" font-family="Plate Mono" font-weight="400" font-size="9.8" fill="#1B1B22" text-anchor="start" data-max-width="210.0">• 502/503 Infinite retry trap</text>
+  <text x="366.0" y="465.0" font-family="Plate Mono" font-weight="400" font-size="9.8" fill="#1B1B22" text-anchor="start" data-max-width="210.0">• DAG fan-out &amp; causal gates</text>
   <rect x="608" y="334" width="240" height="152" rx="3" fill="#EDEBE6" stroke="#1F3FA8" stroke-width="1.2"/>
   <text x="622.0" y="358.0" font-family="Inter Tight" font-weight="600" font-size="13.5" fill="#1F3FA8" text-anchor="start" data-max-width="212.0">ChaosSession Invariants</text>
   <text x="622.0" y="380.0" font-family="Plate Mono" font-weight="400" font-size="9.8" fill="#1B1B22" text-anchor="start" data-max-width="212.0">• max_steps &amp; token_budget</text>
@@ -185,7 +185,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   <text x="622.0" y="414.0" font-family="Plate Mono" font-weight="400" font-size="9.8" fill="#1B1B22" text-anchor="start" data-max-width="212.0">• Retry-After clock check</text>
   <text x="622.0" y="431.0" font-family="Plate Mono" font-weight="400" font-size="9.8" fill="#1B1B22" text-anchor="start" data-max-width="212.0">• Cursor cycle &amp; ETag thrash</text>
   <text x="622.0" y="448.0" font-family="Plate Mono" font-weight="400" font-size="9.8" fill="#1B1B22" text-anchor="start" data-max-width="212.0">• 18-state transition matrix</text>
-  <text x="622.0" y="465.0" font-family="Plate Mono" font-weight="400" font-size="9.8" fill="#1B1B22" text-anchor="start" data-max-width="212.0">• Retry-amp p50 / p95 / max</text>
+  <text x="622.0" y="465.0" font-family="Plate Mono" font-weight="400" font-size="9.8" fill="#1B1B22" text-anchor="start" data-max-width="212.0">• SARIF 2.1, JUnit &amp; score</text>
   <line x1="868" y1="226" x2="924" y2="226" stroke="#4E4E5A" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-ink)"/>
   <line x1="868" y1="398" x2="924" y2="398" stroke="#1F3FA8" stroke-width="1.8" marker-end="url(#arr-cyan)"/>
   <text x="896.0" y="214.0" font-family="Plate Mono" font-weight="400" font-size="9.5" fill="#4E4E5A" text-anchor="middle" data-max-width="52.0">record</text>
@@ -201,7 +201,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   <text x="944.0" y="376.0" font-family="Inter Tight" font-weight="600" font-size="15.5" fill="#1B1B22" text-anchor="start" data-max-width="192.0">Deterministic Proof</text>
   <text x="944.0" y="402.0" font-family="Inter Tight" font-weight="400" font-size="12.0" fill="#1B1B22" text-anchor="start" data-max-width="192.0">500 seeded chaos scenarios</text>
   <text x="944.0" y="422.0" font-family="Inter Tight" font-weight="400" font-size="12.0" fill="#1B1B22" text-anchor="start" data-max-width="192.0">0 outbound API calls</text>
-  <text x="944.0" y="452.0" font-family="Plate Mono" font-weight="400" font-size="9.5" fill="#1F3FA8" text-anchor="start" data-max-width="196.0">SHA-256 locked JSON reports</text>
+  <text x="944.0" y="452.0" font-family="Plate Mono" font-weight="400" font-size="9.5" fill="#1F3FA8" text-anchor="start" data-max-width="196.0">SHA-256 · SARIF · JUnit</text>
   <line x1="24" y1="536" x2="1176" y2="536" stroke="#BEB9AD" stroke-width="1"/>
   <text x="48.0" y="568.0" font-family="Plate Mono" font-weight="400" font-size="11.0" fill="#1B1B22" text-anchor="start" data-max-width="690.0">tool-chaos-sim · Minimal-dep Rust core (std::net, MSRV 1.85.0) + PyO3 Python SDK</text>
   <text x="1152.0" y="568.0" font-family="Plate Mono" font-weight="400" font-size="10.0" fill="#4E4E5A" text-anchor="end" data-max-width="440.0">PRNG: SplitMix64 + Xoshiro256++ · Offline self-contained</text>

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$ROOT/.toolchain/bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+CDPATH=''
 cd "$ROOT"
 
 echo "==> [security] verify local-only verification (no .github/ directory)"
@@ -11,12 +12,16 @@ if [ -e "$ROOT/.github" ]; then
   exit 1
 fi
 
-if ! command -v gitleaks >/dev/null 2>&1; then
+if command -v gitleaks >/dev/null 2>&1; then
+  :
+else
   echo "FAIL: gitleaks not found in PATH or .toolchain/bin" >&2
   exit 1
 fi
 
-if ! command -v cargo-audit >/dev/null 2>&1; then
+if command -v cargo-audit >/dev/null 2>&1; then
+  :
+else
   echo "FAIL: cargo-audit not found in PATH or .toolchain/bin" >&2
   exit 1
 fi
@@ -31,7 +36,9 @@ echo "==> [security] cargo audit (Rust dependency advisories)"
 cargo audit
 
 if [ -f "$ROOT/pyproject.toml" ] && [ -f "$ROOT/uv.lock" ]; then
-  if ! command -v uv >/dev/null 2>&1; then
+  if command -v uv >/dev/null 2>&1; then
+    :
+  else
     echo "FAIL: uv is required for Python dependency audit" >&2
     exit 1
   fi
@@ -49,7 +56,7 @@ if [ -f "$ROOT/pyproject.toml" ] && [ -f "$ROOT/uv.lock" ]; then
 fi
 
 echo "==> [security] public-safe repository hygiene & commit metadata check"
-python3 - "$ROOT" <<'PY'
+python3 -I -B - "$ROOT" <<'PY'
 import os
 import re
 import subprocess
@@ -61,10 +68,25 @@ lockfiles = {"uv.lock", "Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "ya
 binary_exts = {".png", ".jpg", ".jpeg", ".webp", ".woff2", ".ttf", ".ico"}
 
 patterns = [
-    ("private_key_header", re.compile(r"BEGIN (?:OPENSSH|RSA|EC|DSA|PGP|PRIVATE) .*KEY")),
-    ("ssh_public_key_blob", re.compile(r"\bssh-(?:ed25519|rsa)\s+AAAA[0-9A-Za-z+/=]{20,}")),
-    ("local_home_path", re.compile(r"(?:/Users/(?!example\b|alice\b|runner\b)[A-Za-z0-9._-]+/|/home/(?!example\b|runner\b|ubuntu\b)[A-Za-z0-9._-]+/)")),
-    ("coauthor_trailer", re.compile(r"(?im)^\s*(?:co-authored-by\s*:|generated\s+(?:with|by)\b)")),
+    (
+        "private_key_header",
+        re.compile("BEG" + "IN (?:OPENSSH|RSA|EC|DSA|PGP|PRIVATE) .*KEY"),
+    ),
+    (
+        "ssh_public_key_blob",
+        re.compile(r"\bssh-" + r"(?:ed25519|rsa)\s+AA" + r"AA[0-9A-Za-z+/=]{20,}"),
+    ),
+    (
+        "local_home_path",
+        re.compile(
+            r"(?:/Users/(?!example\b|alice\b|runner\b)[A-Za-z0-9._-]+/"
+            r"|/home/(?!example\b|runner\b|ubuntu\b)[A-Za-z0-9._-]+/)"
+        ),
+    ),
+    (
+        "coauthor_trailer",
+        re.compile(r"(?im)^\s*(?:co-authored-" + r"by\s*:|generated\s+(?:with|by)\b)"),
+    ),
 ]
 ipv4_re = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 

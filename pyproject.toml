@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "tool-chaos-sim"
-version = "0.1.0"
+version = "0.2.0"
 description = "Deterministic MCP and tool-call fault-injection, cassette replay, and loop-pathology harness"
 readme = "README.md"
 license = { text = "MIT" }
