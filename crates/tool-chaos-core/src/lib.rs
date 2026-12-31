@@ -14,6 +14,7 @@ pub mod rng;
 pub mod runtime;
 pub mod session;
 pub mod shrink;
+pub mod stream_probe;
 pub mod suite;
 
 /// Crate version string.

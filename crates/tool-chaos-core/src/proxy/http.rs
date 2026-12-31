@@ -276,6 +276,78 @@ pub fn write_http_response<W: Write>(
     Ok(())
 }
 
+/// Writes an HTTP/1.1 response with optional RFC 9112 `Transfer-Encoding: chunked`,
+/// deterministic small-fragment TCP writes (`fragment_chunk_bytes`), and abrupt mid-stream
+/// EOF cuts (`mid_stream_eof_percent` in `1..=99`).
+pub fn write_http_response_streamed<W: Write>(
+    stream: &mut W,
+    resp: &HttpResponse,
+    use_chunked: bool,
+    fragment_chunk_bytes: Option<usize>,
+    mid_stream_eof_percent: Option<u8>,
+) -> Result<(), ProxyError> {
+    let reason = sanitize_header_value(&resp.reason)?;
+    let mut head = format!("HTTP/1.1 {} {reason}\r\n", resp.status);
+    for (k, v) in &resp.headers {
+        let low = k.to_ascii_lowercase();
+        if HOP_BY_HOP_HEADERS.contains(&low.as_str()) {
+            continue;
+        }
+        let sk = sanitize_header_value(k)?;
+        let sv = sanitize_header_value(v)?;
+        head.push_str(&format!("{sk}: {sv}\r\n"));
+    }
+
+    let clamped_pct = mid_stream_eof_percent.map(|p| p.clamp(1, 99));
+    let cut_len = match clamped_pct {
+        Some(pct) if resp.body.len() >= 2 => ((resp.body.len() * usize::from(pct)) / 100)
+            .max(1)
+            .min(resp.body.len() - 1),
+        Some(_) => resp.body.len(),
+        None => resp.body.len(),
+    };
+    let frag_size = fragment_chunk_bytes.map(|n| n.max(1));
+
+    if use_chunked {
+        head.push_str("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+        stream.write_all(head.as_bytes())?;
+        stream.flush()?;
+
+        let body_slice = &resp.body[..cut_len];
+        let step = frag_size.unwrap_or_else(|| body_slice.len().max(1));
+        for chunk in body_slice.chunks(step) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let prefix = format!("{:x}\r\n", chunk.len());
+            stream.write_all(prefix.as_bytes())?;
+            stream.write_all(chunk)?;
+            stream.write_all(b"\r\n")?;
+            stream.flush()?;
+        }
+        if clamped_pct.is_none() {
+            stream.write_all(b"0\r\n\r\n")?;
+            stream.flush()?;
+        }
+    } else {
+        // Advertise the full Content-Length so a mid-stream cut produces a genuine short body.
+        head.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            resp.body.len()
+        ));
+        stream.write_all(head.as_bytes())?;
+        stream.flush()?;
+
+        let body_slice = &resp.body[..cut_len];
+        let step = frag_size.unwrap_or_else(|| body_slice.len().max(1));
+        for chunk in body_slice.chunks(step) {
+            stream.write_all(chunk)?;
+            stream.flush()?;
+        }
+    }
+    Ok(())
+}
+
 /// Sends an HTTP/1.1 JSON `POST` to a validated upstream URL and parses the bounded response
 /// (supporting `Content-Length`, `Transfer-Encoding: chunked`, and `text/event-stream` responses).
 pub fn http_client_post_json(

@@ -88,6 +88,7 @@ pub struct ChaosSession {
     pending_etag_refresh: BTreeSet<String>,
     pending_cursor_reset: BTreeSet<String>,
     committed_dropped_tools: BTreeSet<String>,
+    suppressed_ghost_responses: u32,
 }
 
 impl ChaosSession {
@@ -117,7 +118,19 @@ impl ChaosSession {
             pending_etag_refresh: BTreeSet::new(),
             pending_cursor_reset: BTreeSet::new(),
             committed_dropped_tools: BTreeSet::new(),
+            suppressed_ghost_responses: 0,
         }
+    }
+
+    /// Increments the count of late responses suppressed after an in-flight cancellation.
+    pub fn record_suppressed_ghost_response(&mut self) {
+        self.suppressed_ghost_responses = self.suppressed_ghost_responses.saturating_add(1);
+    }
+
+    /// Returns the total number of suppressed ghost responses observed in this session.
+    #[must_use]
+    pub fn suppressed_ghost_responses(&self) -> u32 {
+        self.suppressed_ghost_responses
     }
 
     /// Returns a reference to the loaded cassette.
@@ -995,6 +1008,7 @@ impl ChaosSession {
             wasted_tokens: self.invariants.wasted_tokens(),
             duplicate_side_effects: self.invariants.duplicate_side_effects(),
             retry_after_violations: self.invariants.retry_after_violations(),
+            suppressed_ghost_responses: self.suppressed_ghost_responses,
             passed: violations.is_empty(),
             violations,
             coverage: TransitionCoverage::from_counts(self.transitions.clone()),

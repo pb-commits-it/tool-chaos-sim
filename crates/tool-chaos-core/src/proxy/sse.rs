@@ -16,10 +16,13 @@ use crate::cassette::{Cassette, CassetteRecorder};
 use crate::fault::{ExpectedResolution, FaultSchedule};
 use crate::invariants::InvariantConfig;
 use crate::metrics::SessionReport;
-use crate::protocol::{JsonRpcError, JsonRpcMessage, JsonRpcRequest, McpErrorCode};
+use crate::protocol::{
+    extract_cancelled_request_id, extract_progress_token, JsonRpcError, JsonRpcMessage,
+    JsonRpcRequest, JsonRpcResponse, McpErrorCode, METHOD_PROGRESS,
+};
 use crate::proxy::http::{
     extract_jsonrpc_from_http_response, http_client_post_json, read_http_request_with_deadline,
-    write_http_response, HttpParseError, HttpRequest, HttpResponse,
+    write_http_response, write_http_response_streamed, HttpParseError, HttpRequest, HttpResponse,
 };
 use crate::proxy::stdio::{
     extract_virtual_time_ms, record_pair, strip_internal_chaos_params, write_report_file,
@@ -27,11 +30,12 @@ use crate::proxy::stdio::{
 use crate::proxy::{
     generate_random_session_id, is_json_content_type, sanitize_header_value, sanitize_sse_field,
     validate_loopback_bind, validate_loopback_host_header, validate_loopback_origin_header,
-    validate_upstream_url, ParsedHttpUrl, ProxyError, MAX_CONCURRENT_HTTP_WORKERS,
-    MAX_SSE_SESSIONS, SSE_CHANNEL_CAPACITY, SSE_HEARTBEAT_SECS, SSE_IDLE_TIMEOUT_SECS,
-    TOTAL_HTTP_REQUEST_DEADLINE_SECS,
+    validate_upstream_url, ClientScope, InFlightCancelTracker, ParsedHttpUrl, ProxyError,
+    MAX_CONCURRENT_HTTP_WORKERS, MAX_SSE_SESSIONS, SSE_CHANNEL_CAPACITY, SSE_HEARTBEAT_SECS,
+    SSE_IDLE_TIMEOUT_SECS, TOTAL_HTTP_REQUEST_DEADLINE_SECS,
 };
 use crate::session::{ChaosSession, LiveCallPlan, SessionDispatch};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -42,6 +46,46 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+/// Streaming, fragmentation, progress, and cancellation chaos profile attached to an SSE replay proxy.
+///
+/// Passed to [`SseProxyHandle::start_replay_with_profile`] so [`SseProxyConfig`] remains
+/// completely source-compatible with existing struct-literal callers.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StreamChaosProfile {
+    /// Deterministic write fragment size in bytes (`>= 1` when `Some`); splits multibyte UTF-8
+    /// payloads across TCP / chunk boundaries.
+    pub fragment_chunk_bytes: Option<usize>,
+    /// Emit RFC 9112 `Transfer-Encoding: chunked` framing on `POST /mcp` responses.
+    pub use_chunked_encoding: bool,
+    /// When `true`, emit `text/event-stream` whenever `Accept` contains `text/event-stream`
+    /// (even alongside `application/json`). When `false`, preserves default JSON-first selection.
+    pub force_sse_response: bool,
+    /// Number of `notifications/progress` frames (`0..=64`) emitted before the final result,
+    /// strictly gated on the request carrying `params._meta.progressToken`.
+    pub progress_events_per_call: u32,
+    /// When `Some(pct)` (`1..=99`), writes only `pct%` of the body bytes and abruptly closes the
+    /// TCP stream without `0\r\n\r\n` or remaining bytes.
+    pub mid_stream_eof_percent: Option<u8>,
+    /// Chaos probe option simulating a buggy upstream that still emits a late ghost response
+    /// after client-originated `notifications/cancelled`.
+    pub emit_ghost_after_cancel: bool,
+    /// Opt-in LSP-style `-32800` cancellation error mode (`false` by default; MCP suppresses
+    /// responses to cancelled requests by default).
+    pub emit_lsp_cancelled_error: bool,
+    /// Optional bounded replay delay in milliseconds (`<= 2000`) to hold non-`initialize`
+    /// replay requests in flight for concurrent cancellation testing.
+    pub replay_delay_ms: u64,
+}
+
+impl StreamChaosProfile {
+    fn uses_streamed_writer(&self) -> bool {
+        self.use_chunked_encoding
+            || self.fragment_chunk_bytes.is_some()
+            || self.mid_stream_eof_percent.is_some()
+    }
+}
 
 /// Configuration for starting an offline loopback HTTP+SSE replay server.
 #[derive(Debug, Clone)]
@@ -166,6 +210,8 @@ struct SharedState {
     live_call_gate: Mutex<()>,
     recorder: Mutex<CassetteRecorder>,
     hub: SseSessionHub,
+    stream_profile: StreamChaosProfile,
+    cancel_tracker: Mutex<InFlightCancelTracker>,
     active_workers: AtomicUsize,
     started: Instant,
     stop: Arc<AtomicBool>,
@@ -216,8 +262,16 @@ pub struct SseProxyHandle {
 }
 
 impl SseProxyHandle {
-    /// Starts an offline `$0` loopback HTTP+SSE replay proxy.
+    /// Starts an offline `$0` loopback HTTP+SSE replay proxy with default streaming behavior.
     pub fn start_replay(cfg: SseProxyConfig) -> Result<Self, ProxyError> {
+        Self::start_replay_with_profile(cfg, StreamChaosProfile::default())
+    }
+
+    /// Starts an offline `$0` loopback HTTP+SSE replay proxy configured with a [`StreamChaosProfile`].
+    pub fn start_replay_with_profile(
+        cfg: SseProxyConfig,
+        profile: StreamChaosProfile,
+    ) -> Result<Self, ProxyError> {
         let bind_addr = validate_loopback_bind(&cfg.listen_addr)?;
         let session = ChaosSession::new(
             cfg.cassette,
@@ -226,7 +280,7 @@ impl SseProxyHandle {
             cfg.invariants,
             cfg.baseline_healthy_calls,
         );
-        Self::start_inner(bind_addr, ServerMode::Replay, session, None)
+        Self::start_inner(bind_addr, ServerMode::Replay, session, None, profile)
     }
 
     /// Starts a live loopback HTTP+SSE cassette recording proxy forwarding to `upstream_url`.
@@ -257,6 +311,7 @@ impl SseProxyHandle {
             },
             session,
             None,
+            StreamChaosProfile::default(),
         )
     }
 
@@ -279,6 +334,7 @@ impl SseProxyHandle {
             },
             session,
             cfg.report_out,
+            StreamChaosProfile::default(),
         )
     }
 
@@ -292,6 +348,7 @@ impl SseProxyHandle {
         mode: ServerMode,
         session: ChaosSession,
         report_out: Option<PathBuf>,
+        stream_profile: StreamChaosProfile,
     ) -> Result<Self, ProxyError> {
         let listener = TcpListener::bind(bind_addr)?;
         let addr = listener.local_addr()?;
@@ -302,6 +359,8 @@ impl SseProxyHandle {
             live_call_gate: Mutex::new(()),
             recorder: Mutex::new(CassetteRecorder::new("sse")),
             hub: SseSessionHub::new(),
+            stream_profile,
+            cancel_tracker: Mutex::new(InFlightCancelTracker::new()),
             active_workers: AtomicUsize::new(0),
             started: Instant::now(),
             stop: Arc::clone(&stop),
@@ -422,6 +481,7 @@ impl SseProxyHandle {
                     wasted_tokens: 0,
                     duplicate_side_effects: 0,
                     retry_after_violations: 0,
+                    suppressed_ghost_responses: 0,
                     violations: vec![],
                     passed: false,
                     coverage: crate::metrics::TransitionCoverage::from_counts(BTreeMap::new()),
@@ -537,7 +597,17 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>, permit: Wor
                 return;
             }
             let resp = handle_streamable_post_mcp(&req, &state);
-            let _ = write_http_response(&mut stream, &resp);
+            if state.stream_profile.uses_streamed_writer() && resp.status == 200 {
+                let _ = write_http_response_streamed(
+                    &mut stream,
+                    &resp,
+                    state.stream_profile.use_chunked_encoding,
+                    state.stream_profile.fragment_chunk_bytes,
+                    state.stream_profile.mid_stream_eof_percent,
+                );
+            } else {
+                let _ = write_http_response(&mut stream, &resp);
+            }
         }
         _ => {
             let _ = write_http_response(&mut stream, &HttpResponse::text(404, "not found"));
@@ -637,8 +707,20 @@ fn handle_classic_post_message(req: &HttpRequest, state: &SharedState) -> HttpRe
         Err(err) => return HttpResponse::text(400, err.to_string()),
     };
 
+    let scope = ClientScope::SseSession(session_id.clone());
     match msg {
-        JsonRpcMessage::Notification(_) | JsonRpcMessage::Response(_) => {
+        JsonRpcMessage::Notification(notif) => {
+            if let Some(req_id) = extract_cancelled_request_id(&notif) {
+                let mut tracker = state
+                    .cancel_tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = tracker.handle_client_cancel(&scope, &req_id);
+            }
+            forward_notification_if_live(req, &req.body, state);
+            HttpResponse::text(202, "accepted")
+        }
+        JsonRpcMessage::Response(_) => {
             forward_notification_if_live(req, &req.body, state);
             HttpResponse::text(202, "accepted")
         }
@@ -646,7 +728,82 @@ fn handle_classic_post_message(req: &HttpRequest, state: &SharedState) -> HttpRe
             let now_ms = extract_http_time_ms(req, &rpc_req, state.started);
             let clean_req = strip_internal_chaos_params(&rpc_req);
             let mcp_headers = collect_forward_mcp_headers(req);
-            match evaluate_rpc_request(&clean_req, now_ms, &mcp_headers, state) {
+            let progress_token = extract_progress_token(&clean_req);
+
+            {
+                let mut tracker = state
+                    .cancel_tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if tracker
+                    .register_in_flight(
+                        scope.clone(),
+                        clean_req.id.clone(),
+                        clean_req.method.clone(),
+                    )
+                    .is_err()
+                {
+                    let err_resp = JsonRpcResponse::error(
+                        clean_req.id,
+                        JsonRpcError::new(
+                            McpErrorCode::INTERNAL_ERROR,
+                            "maximum concurrent in-flight requests (1024) reached",
+                            Some(json!({"status": 503})),
+                        ),
+                    );
+                    return HttpResponse::json(
+                        503,
+                        serde_json::to_vec(&err_resp).unwrap_or_default(),
+                        vec![],
+                    );
+                }
+            }
+
+            if matches!(state.mode, ServerMode::Replay)
+                && state.stream_profile.replay_delay_ms > 0
+                && clean_req.method != "initialize"
+            {
+                thread::sleep(Duration::from_millis(
+                    state.stream_profile.replay_delay_ms.min(2_000),
+                ));
+            }
+
+            let eval_result = evaluate_rpc_request(&clean_req, now_ms, &mcp_headers, state);
+            let was_cancelled = {
+                let mut tracker = state
+                    .cancel_tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                tracker.complete_request(&scope, &clean_req.id)
+            };
+
+            if was_cancelled {
+                {
+                    let mut sess = state
+                        .session
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    sess.record_suppressed_ghost_response();
+                }
+                if state.stream_profile.emit_lsp_cancelled_error {
+                    let cancel_resp = JsonRpcResponse::error(
+                        clean_req.id,
+                        JsonRpcError::new(
+                            McpErrorCode::LSP_REQUEST_CANCELLED,
+                            "request cancelled",
+                            None,
+                        ),
+                    );
+                    let payload = serde_json::to_string(&cancel_resp).unwrap_or_default();
+                    let _ = state.hub.send_event(&session_id, "message", &payload);
+                    return HttpResponse::text(202, "accepted");
+                }
+                if !state.stream_profile.emit_ghost_after_cancel {
+                    return HttpResponse::text(202, "accepted");
+                }
+            }
+
+            match eval_result {
                 Ok((
                     SessionDispatch::JsonRpc {
                         http_status,
@@ -657,6 +814,24 @@ fn handle_classic_post_message(req: &HttpRequest, state: &SharedState) -> HttpRe
                     },
                     up_mcp_headers,
                 )) => {
+                    if http_status == 200 {
+                        if let Some(ref token) = progress_token {
+                            let count = state.stream_profile.progress_events_per_call.min(64);
+                            for step in 1..=count {
+                                let notif = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": METHOD_PROGRESS,
+                                    "params": {
+                                        "progressToken": token,
+                                        "progress": step,
+                                        "total": count
+                                    }
+                                });
+                                let line = serde_json::to_string(&notif).unwrap_or_default();
+                                let _ = state.hub.send_event(&session_id, "message", &line);
+                            }
+                        }
+                    }
                     let payload = serde_json::to_string(&response).unwrap_or_default();
                     if let Err(code) = state.hub.send_event(&session_id, "message", &payload) {
                         return HttpResponse::text(code, "SSE session unavailable");
@@ -701,8 +876,26 @@ fn handle_streamable_post_mcp(req: &HttpRequest, state: &SharedState) -> HttpRes
         }
     };
 
+    let scope = match req.headers.get("mcp-session-id") {
+        Some(sid) if !sid.trim().is_empty() => ClientScope::McpSession(sid.trim().to_string()),
+        _ => ClientScope::SingleClient,
+    };
+
     match msg {
-        JsonRpcMessage::Notification(_) | JsonRpcMessage::Response(_) => {
+        JsonRpcMessage::Notification(notif) => {
+            if let Some(req_id) = extract_cancelled_request_id(&notif) {
+                let mut tracker = state
+                    .cancel_tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = tracker.handle_client_cancel(&scope, &req_id);
+            }
+            let extra = forward_notification_if_live(req, &req.body, state);
+            let mut resp = HttpResponse::text(202, "accepted");
+            resp.headers.extend(extra);
+            resp
+        }
+        JsonRpcMessage::Response(_) => {
             let extra = forward_notification_if_live(req, &req.body, state);
             let mut resp = HttpResponse::text(202, "accepted");
             resp.headers.extend(extra);
@@ -712,11 +905,93 @@ fn handle_streamable_post_mcp(req: &HttpRequest, state: &SharedState) -> HttpRes
             let now_ms = extract_http_time_ms(req, &rpc_req, state.started);
             let clean_req = strip_internal_chaos_params(&rpc_req);
             let mcp_headers = collect_forward_mcp_headers(req);
-            let wants_sse = req.headers.get("accept").is_some_and(|a| {
-                a.contains("text/event-stream") && !a.contains("application/json")
-            });
+            let progress_token = extract_progress_token(&clean_req);
+            let wants_sse = if state.stream_profile.force_sse_response {
+                req.headers
+                    .get("accept")
+                    .is_some_and(|a| a.contains("text/event-stream"))
+            } else {
+                req.headers.get("accept").is_some_and(|a| {
+                    a.contains("text/event-stream") && !a.contains("application/json")
+                })
+            };
 
-            match evaluate_rpc_request(&clean_req, now_ms, &mcp_headers, state) {
+            {
+                let mut tracker = state
+                    .cancel_tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if tracker
+                    .register_in_flight(
+                        scope.clone(),
+                        clean_req.id.clone(),
+                        clean_req.method.clone(),
+                    )
+                    .is_err()
+                {
+                    let err_resp = JsonRpcResponse::error(
+                        clean_req.id,
+                        JsonRpcError::new(
+                            McpErrorCode::INTERNAL_ERROR,
+                            "maximum concurrent in-flight requests (1024) reached",
+                            Some(json!({"status": 503})),
+                        ),
+                    );
+                    return HttpResponse::json(
+                        503,
+                        serde_json::to_vec(&err_resp).unwrap_or_default(),
+                        vec![],
+                    );
+                }
+            }
+
+            if matches!(state.mode, ServerMode::Replay)
+                && state.stream_profile.replay_delay_ms > 0
+                && clean_req.method != "initialize"
+            {
+                thread::sleep(Duration::from_millis(
+                    state.stream_profile.replay_delay_ms.min(2_000),
+                ));
+            }
+
+            let eval_result = evaluate_rpc_request(&clean_req, now_ms, &mcp_headers, state);
+            let was_cancelled = {
+                let mut tracker = state
+                    .cancel_tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                tracker.complete_request(&scope, &clean_req.id)
+            };
+
+            if was_cancelled {
+                {
+                    let mut sess = state
+                        .session
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    sess.record_suppressed_ghost_response();
+                }
+                if state.stream_profile.emit_lsp_cancelled_error {
+                    let cancel_resp = JsonRpcResponse::error(
+                        clean_req.id,
+                        JsonRpcError::new(
+                            McpErrorCode::LSP_REQUEST_CANCELLED,
+                            "request cancelled",
+                            None,
+                        ),
+                    );
+                    return HttpResponse::json(
+                        200,
+                        serde_json::to_vec(&cancel_resp).unwrap_or_default(),
+                        vec![],
+                    );
+                }
+                if !state.stream_profile.emit_ghost_after_cancel {
+                    return HttpResponse::text(202, "accepted");
+                }
+            }
+
+            match eval_result {
                 Ok((
                     SessionDispatch::JsonRpc {
                         http_status,
@@ -731,8 +1006,27 @@ fn handle_streamable_post_mcp(req: &HttpRequest, state: &SharedState) -> HttpRes
                     extra.extend(up_mcp_headers);
                     let body = serde_json::to_vec(&response).unwrap_or_default();
                     if wants_sse && http_status == 200 {
+                        let mut sse_text = String::new();
+                        if let Some(ref token) = progress_token {
+                            let count = state.stream_profile.progress_events_per_call.min(64);
+                            for step in 1..=count {
+                                let notif = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": METHOD_PROGRESS,
+                                    "params": {
+                                        "progressToken": token,
+                                        "progress": step,
+                                        "total": count
+                                    }
+                                });
+                                let line = serde_json::to_string(&notif).unwrap_or_default();
+                                let safe_line = sanitize_sse_field(&line);
+                                sse_text
+                                    .push_str(&format!("event: message\ndata: {safe_line}\n\n"));
+                            }
+                        }
                         let safe = sanitize_sse_field(&String::from_utf8_lossy(&body));
-                        let sse_body = format!("event: message\ndata: {safe}\n\n").into_bytes();
+                        sse_text.push_str(&format!("event: message\ndata: {safe}\n\n"));
                         let mut headers =
                             vec![("Content-Type".to_string(), "text/event-stream".to_string())];
                         headers.extend(extra);
@@ -740,7 +1034,7 @@ fn handle_streamable_post_mcp(req: &HttpRequest, state: &SharedState) -> HttpRes
                             status: 200,
                             reason: "OK".to_string(),
                             headers,
-                            body: sse_body,
+                            body: sse_text.into_bytes(),
                         }
                     } else {
                         HttpResponse::json(http_status, body, extra)

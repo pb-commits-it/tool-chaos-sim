@@ -108,3 +108,48 @@ fn cli_replay_stdio_enforces_invariants_and_writes_report() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_probe_strict_is_deterministic_with_omit_timing() {
+    let bin = env!("CARGO_BIN_EXE_tool-chaos-sim");
+    let tmp = std::env::temp_dir().join(format!("tool-chaos-cli-probe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    let run1 = tmp.join("probe1.json");
+    let run2 = tmp.join("probe2.json");
+
+    for out_path in [&run1, &run2] {
+        let out = Command::new(bin)
+            .args([
+                "probe",
+                "--seed",
+                "20261223",
+                "--transport",
+                "all",
+                "--omit-timing",
+                "--strict",
+                "--output",
+            ])
+            .arg(out_path)
+            .output()
+            .expect("run probe");
+        assert!(
+            out.status.success(),
+            "probe failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let b1 = std::fs::read(&run1).expect("read probe1");
+    let b2 = std::fs::read(&run2).expect("read probe2");
+    assert_eq!(b1, b2, "probe --omit-timing JSON must be byte-identical");
+
+    let parsed: Value = serde_json::from_slice(&b1).expect("parse probe json");
+    assert_eq!(parsed["total_probes"], 10);
+    assert_eq!(parsed["resilient_passed"], 10);
+    assert_eq!(parsed["resilient_failed"], 0);
+    assert!(parsed["naive_failed"].as_u64().unwrap_or(0) >= 8);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

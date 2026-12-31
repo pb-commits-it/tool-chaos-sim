@@ -13,7 +13,7 @@ use tool_chaos_core::fault::{FaultSchedule, FaultState};
 use tool_chaos_core::invariants::InvariantConfig;
 use tool_chaos_core::metrics::SuiteRuntimeMode;
 use tool_chaos_core::protocol::{JsonRpcId, JsonRpcMessage};
-use tool_chaos_core::proxy::sse::{SseProxyConfig, SseProxyHandle};
+use tool_chaos_core::proxy::sse::{SseProxyConfig, SseProxyHandle, StreamChaosProfile};
 use tool_chaos_core::proxy::stdio::{run_stdio_record, run_stdio_replay};
 use tool_chaos_core::runtime::ScenarioTask;
 use tool_chaos_core::session::{ChaosSession, SessionDispatch};
@@ -21,6 +21,7 @@ use tool_chaos_core::shrink::{
     build_minimized_cassette, diff_cassettes, shrink_trace, ShrinkConfig, ShrinkPredicate,
     TraceCall,
 };
+use tool_chaos_core::stream_probe::{run_stream_probe_suite, ProbeTransportFilter};
 use tool_chaos_core::suite::{demo_ops_cassette, generate_scenarios, run_chaos_suite, SuiteConfig};
 
 fn parse_runtime_mode(mode: &str) -> PyResult<SuiteRuntimeMode> {
@@ -235,7 +236,7 @@ struct PySseReplayProxy {
 #[pymethods]
 impl PySseReplayProxy {
     #[new]
-    #[pyo3(signature = (cassette_json, schedule_json, listen_addr="127.0.0.1:0", seed=42, max_steps=20, token_budget=10_000, baseline_calls=1, max_retry_amplification=6.0))]
+    #[pyo3(signature = (cassette_json, schedule_json, listen_addr="127.0.0.1:0", seed=42, max_steps=20, token_budget=10_000, baseline_calls=1, max_retry_amplification=6.0, stream_profile_json=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         cassette_json: &str,
@@ -246,6 +247,7 @@ impl PySseReplayProxy {
         token_budget: u64,
         baseline_calls: u32,
         max_retry_amplification: f64,
+        stream_profile_json: Option<&str>,
     ) -> PyResult<Self> {
         let cassette: Cassette = serde_json::from_str(cassette_json)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -260,14 +262,22 @@ impl PySseReplayProxy {
             max_retry_amplification,
             ..InvariantConfig::default()
         };
-        let handle = SseProxyHandle::start_replay(SseProxyConfig {
+        let cfg = SseProxyConfig {
             listen_addr: listen_addr.to_string(),
             cassette,
             schedule,
             seed,
             invariants: inv,
             baseline_healthy_calls: baseline_calls.max(1),
-        })
+        };
+        let handle = match stream_profile_json {
+            Some(raw_profile) => {
+                let profile: StreamChaosProfile = serde_json::from_str(raw_profile)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                SseProxyHandle::start_replay_with_profile(cfg, profile)
+            }
+            None => SseProxyHandle::start_replay(cfg),
+        }
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let addr = handle.addr().to_string();
         Ok(Self {
@@ -563,6 +573,28 @@ fn build_minimized_cassette_json(
     serde_json::to_string(&minimized).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
+#[pyfunction]
+#[pyo3(signature = (seed=20_261_223, transport="all", omit_timing=false))]
+fn run_stream_probes_json(
+    py: Python<'_>,
+    seed: u64,
+    transport: &str,
+    omit_timing: bool,
+) -> PyResult<String> {
+    let filter = match transport {
+        "all" => ProbeTransportFilter::All,
+        "stdio" => ProbeTransportFilter::Stdio,
+        "sse" => ProbeTransportFilter::Sse,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "invalid transport `{other}` (expected all|stdio|sse)"
+            )))
+        }
+    };
+    let report = py.detach(|| run_stream_probe_suite(seed, filter, omit_timing));
+    serde_json::to_string(&report).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_suite_json, m)?)?;
@@ -571,6 +603,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(diff_cassettes_json, m)?)?;
     m.add_function(wrap_pyfunction!(shrink_trace_json, m)?)?;
     m.add_function(wrap_pyfunction!(build_minimized_cassette_json, m)?)?;
+    m.add_function(wrap_pyfunction!(run_stream_probes_json, m)?)?;
     m.add_function(wrap_pyfunction!(demo_ops_cassette_json, m)?)?;
     m.add_function(wrap_pyfunction!(load_and_verify_cassette_json, m)?)?;
     m.add_function(wrap_pyfunction!(generate_scenarios_json, m)?)?;

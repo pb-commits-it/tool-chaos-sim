@@ -24,6 +24,7 @@ class SseChaosProxy:
         max_steps: int = 20,
         token_budget: int = 10_000,
         baseline_calls: int = 1,
+        stream_profile: dict[str, Any] | None = None,
     ) -> None:
         self._cassette_json = json.dumps(cassette)
         self._schedule_json = json.dumps(schedule)
@@ -32,6 +33,9 @@ class SseChaosProxy:
         self._max_steps = max_steps
         self._token_budget = token_budget
         self._baseline_calls = baseline_calls
+        self._stream_profile_json = (
+            json.dumps(stream_profile) if stream_profile is not None else None
+        )
         self._handle: _native.SseReplayProxy | None = None
         self.report: dict[str, Any] | None = None
 
@@ -44,6 +48,8 @@ class SseChaosProxy:
             self._max_steps,
             self._token_budget,
             self._baseline_calls,
+            6.0,
+            self._stream_profile_json,
         )
         return self
 

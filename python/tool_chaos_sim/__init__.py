@@ -25,6 +25,7 @@ __all__ = [
     "load_cassette",
     "post_mcp_json",
     "run_dag_suite",
+    "run_stream_probes",
     "run_suite",
     "shrink_trace",
     "validate_dag_spec",
@@ -314,3 +315,12 @@ def build_minimized_cassette(
             json.dumps(minimal_sequence),
         )
     )
+
+
+def run_stream_probes(
+    seed: int = 20_261_223,
+    transport: str = "all",
+    omit_timing: bool = False,
+) -> dict[str, Any]:
+    """Run MCP streaming, cancellation, partial-frame, and correlation chaos probes."""
+    return json.loads(_native.run_stream_probes_json(seed, transport, omit_timing))

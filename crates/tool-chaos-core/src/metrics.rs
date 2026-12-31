@@ -536,6 +536,9 @@ pub struct SessionReport {
     pub duplicate_side_effects: u32,
     /// `Retry-After` violations observed.
     pub retry_after_violations: u32,
+    /// Number of late ghost responses suppressed after client-originated `notifications/cancelled`.
+    #[serde(default)]
+    pub suppressed_ghost_responses: u32,
     /// All invariant violations observed (`empty` == PASS).
     pub violations: Vec<ViolationKind>,
     /// True iff `violations.is_empty()`.

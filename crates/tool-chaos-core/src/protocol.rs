@@ -39,6 +39,43 @@ impl McpErrorCode {
     pub const GATEWAY_TIMEOUT: i64 = -32054;
     /// Server-defined code when chaos invariant enforcement rejects a call.
     pub const INVARIANT_VIOLATION: i64 = -32090;
+    /// Opt-in LSP-style cancellation error code (`-32800`); MCP itself defines no cancellation
+    /// error code, so responses to cancelled requests are suppressed by default unless this
+    /// opt-in chaos mode is explicitly enabled.
+    pub const LSP_REQUEST_CANCELLED: i64 = -32800;
+}
+
+/// MCP cancellation notification method name.
+pub const METHOD_CANCELLED: &str = "notifications/cancelled";
+/// MCP progress notification method name.
+pub const METHOD_PROGRESS: &str = "notifications/progress";
+
+/// Extracts the type-exact `requestId` from an MCP `notifications/cancelled` notification.
+///
+/// Returns `None` if `notif.method != "notifications/cancelled"` or if `params.requestId` is
+/// missing, null, or neither an integer nor a string. Never coerces `"1"` to `1`.
+#[must_use]
+pub fn extract_cancelled_request_id(notif: &JsonRpcNotification) -> Option<JsonRpcId> {
+    if notif.method != METHOD_CANCELLED {
+        return None;
+    }
+    let raw_id = notif.params.as_ref()?.get("requestId")?;
+    if let Some(n) = raw_id.as_i64() {
+        Some(JsonRpcId::Number(n))
+    } else {
+        raw_id.as_str().map(|s| JsonRpcId::String(s.to_string()))
+    }
+}
+
+/// Extracts `params._meta.progressToken` from a JSON-RPC request when present as a string or integer.
+#[must_use]
+pub fn extract_progress_token(req: &JsonRpcRequest) -> Option<Value> {
+    let token = req.params.as_ref()?.get("_meta")?.get("progressToken")?;
+    if token.is_string() || token.as_i64().is_some() || token.as_u64().is_some() {
+        Some(token.clone())
+    } else {
+        None
+    }
 }
 
 /// Errors produced when parsing or validating JSON-RPC 2.0 messages.

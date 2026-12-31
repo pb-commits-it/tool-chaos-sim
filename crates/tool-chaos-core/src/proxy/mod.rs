@@ -6,6 +6,8 @@ pub mod http;
 pub mod sse;
 pub mod stdio;
 
+use crate::protocol::JsonRpcId;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use thiserror::Error;
@@ -28,6 +30,101 @@ pub const SSE_HEARTBEAT_SECS: u64 = 15;
 pub const SSE_IDLE_TIMEOUT_SECS: u64 = 300;
 /// Bounded per-session SSE message queue depth (`try_send`, never blocks POST handlers).
 pub const SSE_CHANNEL_CAPACITY: usize = 128;
+/// Maximum concurrent in-flight requests tracked per proxy instance (rejects beyond cap; never evicts).
+pub const MAX_IN_FLIGHT_REQUESTS: usize = 1024;
+
+/// Per-client correlation scope isolating JSON-RPC request IDs across concurrent sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ClientScope {
+    /// Single-client scope (used by `stdio` relays and sessionless Streamable HTTP `/mcp` clients).
+    SingleClient,
+    /// Legacy `/sse` + `/message?sessionId=<id>` client scope.
+    SseSession(String),
+    /// Streamable HTTP `/mcp` client scope keyed by the `Mcp-Session-Id` header.
+    McpSession(String),
+}
+
+/// Error returned when [`InFlightCancelTracker::register_in_flight`] reaches
+/// [`MAX_IN_FLIGHT_REQUESTS`] without evicting existing entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("maximum concurrent in-flight requests ({MAX_IN_FLIGHT_REQUESTS}) reached")]
+pub struct InFlightLimitExceeded;
+
+/// Unpoisonable MCP-compliant tracker for in-flight requests and client-originated cancellations.
+///
+/// Keyed by `(ClientScope, JsonRpcId)` so concurrent clients reusing numeric/string IDs never
+/// interfere with one another. Cancellations for unknown IDs, completed IDs, or `initialize` are
+/// ignored without modifying state, and reaching [`MAX_IN_FLIGHT_REQUESTS`] rejects new requests
+/// without evicting active entries.
+#[derive(Debug, Default, Clone)]
+pub struct InFlightCancelTracker {
+    in_flight_requests: HashMap<(ClientScope, JsonRpcId), String>,
+    cancelled_in_flight: HashSet<(ClientScope, JsonRpcId)>,
+}
+
+impl InFlightCancelTracker {
+    /// Creates an empty cancellation tracker.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers an in-flight client-originated request under `(scope, id)`.
+    ///
+    /// Returns `Err(InFlightLimitExceeded)` if [`MAX_IN_FLIGHT_REQUESTS`] active requests are
+    /// already tracked; existing entries are never evicted.
+    pub fn register_in_flight(
+        &mut self,
+        scope: ClientScope,
+        id: JsonRpcId,
+        method: impl Into<String>,
+    ) -> Result<(), InFlightLimitExceeded> {
+        let key = (scope, id);
+        if !self.in_flight_requests.contains_key(&key)
+            && self.in_flight_requests.len() >= MAX_IN_FLIGHT_REQUESTS
+        {
+            return Err(InFlightLimitExceeded);
+        }
+        self.in_flight_requests.insert(key, method.into());
+        Ok(())
+    }
+
+    /// Records a client-originated `notifications/cancelled` for `(scope, request_id)`.
+    ///
+    /// Returns `true` iff `(scope, request_id)` is currently in flight and its method is not
+    /// `"initialize"`. Unknown IDs, completed IDs, and `initialize` are ignored.
+    pub fn handle_client_cancel(&mut self, scope: &ClientScope, request_id: &JsonRpcId) -> bool {
+        let key = (scope.clone(), request_id.clone());
+        match self.in_flight_requests.get(&key) {
+            Some(method) if method != "initialize" => {
+                self.cancelled_in_flight.insert(key);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Marks `(scope, id)` as completed and removes it from both maps.
+    ///
+    /// Returns `true` iff this request was cancelled while in flight.
+    pub fn complete_request(&mut self, scope: &ClientScope, id: &JsonRpcId) -> bool {
+        let key = (scope.clone(), id.clone());
+        self.in_flight_requests.remove(&key);
+        self.cancelled_in_flight.remove(&key)
+    }
+
+    /// Returns the number of currently tracked in-flight requests.
+    #[must_use]
+    pub fn in_flight_len(&self) -> usize {
+        self.in_flight_requests.len()
+    }
+
+    /// Returns the number of currently tracked cancelled in-flight requests.
+    #[must_use]
+    pub fn cancelled_len(&self) -> usize {
+        self.cancelled_in_flight.len()
+    }
+}
 
 /// Errors returned by `stdio` and HTTP+SSE proxy operations.
 #[derive(Debug, Error)]

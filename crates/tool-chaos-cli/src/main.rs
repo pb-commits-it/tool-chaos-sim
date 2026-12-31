@@ -21,6 +21,7 @@ use tool_chaos_core::shrink::{
     build_minimized_cassette, diff_cassettes, load_bounded_json, shrink_trace, ShrinkConfig,
     ShrinkPredicate, TraceCall,
 };
+use tool_chaos_core::stream_probe::{run_stream_probe_suite, ProbeTransportFilter};
 use tool_chaos_core::suite::{demo_ops_cassette, run_chaos_suite, SuiteConfig};
 
 #[derive(Debug, Parser)]
@@ -47,6 +48,23 @@ impl From<RuntimeArg> for SuiteRuntimeMode {
             RuntimeArg::Resilient => Self::Resilient,
             RuntimeArg::Naive => Self::Naive,
             RuntimeArg::Compare => Self::Compare,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ProbeTransportArg {
+    All,
+    Stdio,
+    Sse,
+}
+
+impl From<ProbeTransportArg> for ProbeTransportFilter {
+    fn from(value: ProbeTransportArg) -> Self {
+        match value {
+            ProbeTransportArg::All => Self::All,
+            ProbeTransportArg::Stdio => Self::Stdio,
+            ProbeTransportArg::Sse => Self::Sse,
         }
     }
 }
@@ -187,6 +205,24 @@ enum Commands {
         /// Optional path to write a minimized Cassette v1 retaining only referenced interactions.
         #[arg(long)]
         minimized_cassette: Option<PathBuf>,
+    },
+    /// Run MCP streaming, cancellation, partial-frame, and out-of-order correlation chaos probes.
+    Probe {
+        /// Deterministic 64-bit PRNG seed.
+        #[arg(long, default_value_t = 20_261_223)]
+        seed: u64,
+        /// Transport scope (`all`, `stdio`, or `sse`).
+        #[arg(long, value_enum, default_value_t = ProbeTransportArg::All)]
+        transport: ProbeTransportArg,
+        /// Optional path to write the probe JSON report.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Omit wall-clock timing fields for byte-identical deterministic JSON output.
+        #[arg(long)]
+        omit_timing: bool,
+        /// Exit with code 2 if any probe fails for the resilient stream client.
+        #[arg(long)]
+        strict: bool,
     },
 }
 
@@ -927,6 +963,46 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 result.budget_exhausted,
                 &result.deterministic_sha256[..16]
             );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Probe {
+            seed,
+            transport,
+            output,
+            omit_timing,
+            strict,
+        } => {
+            let report = run_stream_probe_suite(seed, transport.into(), omit_timing);
+            if let Some(ref path) = output {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to create output dir: {e}"))?;
+                    }
+                }
+                let json = serde_json::to_string_pretty(&report)
+                    .map_err(|e| format!("serialize probe report: {e}"))?;
+                std::fs::write(path, json).map_err(|e| format!("write {}: {e}", path.display()))?;
+            }
+            println!(
+                "tool-chaos-sim probe | total={} resilient={}/{} naive={}/{} sha256={}{}",
+                report.total_probes,
+                report.resilient_passed,
+                report.total_probes,
+                report.naive_passed,
+                report.total_probes,
+                &report.deterministic_sha256[..16],
+                report
+                    .elapsed_ms
+                    .map_or_else(String::new, |ms| format!(" elapsed={ms}ms"))
+            );
+            if strict && report.resilient_failed > 0 {
+                eprintln!(
+                    "stream probe strict check failed ({} resilient probe failure(s))",
+                    report.resilient_failed
+                );
+                return Ok(ExitCode::from(2));
+            }
             Ok(ExitCode::SUCCESS)
         }
     }

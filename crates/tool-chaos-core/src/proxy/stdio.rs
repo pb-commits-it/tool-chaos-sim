@@ -16,9 +16,10 @@ use crate::fault::FaultSchedule;
 use crate::invariants::InvariantConfig;
 use crate::metrics::SessionReport;
 use crate::protocol::{
-    JsonRpcError, JsonRpcId, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, McpErrorCode,
+    extract_cancelled_request_id, JsonRpcError, JsonRpcId, JsonRpcMessage, JsonRpcRequest,
+    JsonRpcResponse, McpErrorCode,
 };
-use crate::proxy::{ProxyError, MAX_STDIO_LINE_BYTES};
+use crate::proxy::{ClientScope, InFlightCancelTracker, ProxyError, MAX_STDIO_LINE_BYTES};
 use crate::session::{ChaosSession, LiveCallPlan, SessionDispatch};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
@@ -163,6 +164,7 @@ struct BidirectionalRelay<'a, W: Write> {
     queued_client_lines: VecDeque<String>,
     timed_out_ids: HashSet<JsonRpcId>,
     timed_out_order: VecDeque<JsonRpcId>,
+    cancel_tracker: InFlightCancelTracker,
     client_eof: bool,
     upstream_eof: bool,
 }
@@ -269,8 +271,17 @@ impl<W: Write> BidirectionalRelay<'_, W> {
                                 continue;
                             }
                             match JsonRpcMessage::parse_line(&cline) {
-                                Ok(JsonRpcMessage::Response(_))
-                                | Ok(JsonRpcMessage::Notification(_)) => {
+                                Ok(JsonRpcMessage::Notification(notif)) => {
+                                    if let Some(req_id) = extract_cancelled_request_id(&notif) {
+                                        let _ = self.cancel_tracker.handle_client_cancel(
+                                            &ClientScope::SingleClient,
+                                            &req_id,
+                                        );
+                                    }
+                                    writeln!(self.up_in, "{cline}")?;
+                                    self.up_in.flush()?;
+                                }
+                                Ok(JsonRpcMessage::Response(_)) => {
                                     writeln!(self.up_in, "{cline}")?;
                                     self.up_in.flush()?;
                                 }
@@ -351,6 +362,7 @@ pub fn run_stdio_replay<R: BufRead, W: Write>(
     enforce_invariants: bool,
 ) -> Result<SessionReport, ProxyError> {
     let started = Instant::now();
+    let mut cancel_tracker = InFlightCancelTracker::new();
 
     while let Some(line) = read_bounded_line(reader, MAX_STDIO_LINE_BYTES)? {
         if line.trim().is_empty() {
@@ -365,13 +377,53 @@ pub fn run_stdio_replay<R: BufRead, W: Write>(
         };
 
         match msg {
-            JsonRpcMessage::Notification(_) | JsonRpcMessage::Response(_) => {}
+            JsonRpcMessage::Notification(notif) => {
+                if let Some(req_id) = extract_cancelled_request_id(&notif) {
+                    // Only currently in-flight IDs can be cancelled; unknown/completed/initialize
+                    // IDs are ignored and never poison future requests.
+                    let _ =
+                        cancel_tracker.handle_client_cancel(&ClientScope::SingleClient, &req_id);
+                }
+            }
+            JsonRpcMessage::Response(_) => {}
             JsonRpcMessage::Request(req) => {
                 let now_ms = extract_virtual_time_ms(&req).unwrap_or_else(|| {
                     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
                 });
                 let clean_req = strip_internal_chaos_params(&req);
-                match session.handle_request(&clean_req, now_ms) {
+                if cancel_tracker
+                    .register_in_flight(
+                        ClientScope::SingleClient,
+                        clean_req.id.clone(),
+                        clean_req.method.clone(),
+                    )
+                    .is_err()
+                {
+                    let err_resp = JsonRpcResponse::error(
+                        clean_req.id,
+                        JsonRpcError::new(
+                            McpErrorCode::INTERNAL_ERROR,
+                            "maximum concurrent in-flight requests (1024) reached",
+                            Some(json!({"status": 503})),
+                        ),
+                    );
+                    writeln!(
+                        writer,
+                        "{}",
+                        serde_json::to_string(&err_resp)
+                            .map_err(|e| ProxyError::Protocol(e.to_string()))?
+                    )?;
+                    writer.flush()?;
+                    continue;
+                }
+                let dispatch = session.handle_request(&clean_req, now_ms);
+                let was_cancelled =
+                    cancel_tracker.complete_request(&ClientScope::SingleClient, &clean_req.id);
+                if was_cancelled {
+                    session.record_suppressed_ghost_response();
+                    continue;
+                }
+                match dispatch {
                     SessionDispatch::JsonRpc { response, .. } => {
                         writeln!(
                             writer,
@@ -444,6 +496,7 @@ pub fn run_stdio_record<R: BufRead + Send + 'static, W: Write>(
             queued_client_lines: VecDeque::new(),
             timed_out_ids: HashSet::new(),
             timed_out_order: VecDeque::new(),
+            cancel_tracker: InFlightCancelTracker::new(),
             client_eof: false,
             upstream_eof: false,
         };
@@ -461,7 +514,18 @@ pub fn run_stdio_record<R: BufRead + Send + 'static, W: Write>(
             };
 
             match msg {
-                JsonRpcMessage::Notification(_) | JsonRpcMessage::Response(_) => {
+                JsonRpcMessage::Notification(notif) => {
+                    if let Some(req_id) = extract_cancelled_request_id(&notif) {
+                        let _ = relay
+                            .cancel_tracker
+                            .handle_client_cancel(&ClientScope::SingleClient, &req_id);
+                    }
+                    if writeln!(relay.up_in, "{line}").is_err() || relay.up_in.flush().is_err() {
+                        break;
+                    }
+                    relay.drain_ready_upstream()?;
+                }
+                JsonRpcMessage::Response(_) => {
                     if writeln!(relay.up_in, "{line}").is_err() || relay.up_in.flush().is_err() {
                         break;
                     }
@@ -469,21 +533,58 @@ pub fn run_stdio_record<R: BufRead + Send + 'static, W: Write>(
                 }
                 JsonRpcMessage::Request(req) => {
                     let clean_req = strip_internal_chaos_params(&req);
+                    if relay
+                        .cancel_tracker
+                        .register_in_flight(
+                            ClientScope::SingleClient,
+                            clean_req.id.clone(),
+                            clean_req.method.clone(),
+                        )
+                        .is_err()
+                    {
+                        let err_resp = JsonRpcResponse::error(
+                            clean_req.id,
+                            JsonRpcError::new(
+                                McpErrorCode::INTERNAL_ERROR,
+                                "maximum concurrent in-flight requests (1024) reached",
+                                Some(json!({"status": 503})),
+                            ),
+                        );
+                        writeln!(
+                            relay.client_out,
+                            "{}",
+                            serde_json::to_string(&err_resp)
+                                .map_err(|e| ProxyError::Protocol(e.to_string()))?
+                        )?;
+                        relay.client_out.flush()?;
+                        continue;
+                    }
                     let clean_line = serde_json::to_string(&clean_req)
                         .map_err(|e| ProxyError::Protocol(e.to_string()))?;
                     if writeln!(relay.up_in, "{clean_line}").is_err()
                         || relay.up_in.flush().is_err()
                     {
+                        let _ = relay
+                            .cancel_tracker
+                            .complete_request(&ClientScope::SingleClient, &clean_req.id);
                         break;
                     }
 
                     match relay.wait_for_response(&clean_req.id, UPSTREAM_READ_TIMEOUT)? {
                         UpstreamWait::Matched(resp_line, resp) => {
-                            record_pair(&mut recorder, &clean_req, &resp);
-                            writeln!(relay.client_out, "{resp_line}")?;
-                            relay.client_out.flush()?;
+                            let was_cancelled = relay
+                                .cancel_tracker
+                                .complete_request(&ClientScope::SingleClient, &clean_req.id);
+                            if !was_cancelled {
+                                record_pair(&mut recorder, &clean_req, &resp);
+                                writeln!(relay.client_out, "{resp_line}")?;
+                                relay.client_out.flush()?;
+                            }
                         }
                         UpstreamWait::TimedOut => {
+                            let _ = relay
+                                .cancel_tracker
+                                .complete_request(&ClientScope::SingleClient, &clean_req.id);
                             let err_resp = JsonRpcResponse::error(
                                 clean_req.id,
                                 JsonRpcError::new(
@@ -500,7 +601,12 @@ pub fn run_stdio_record<R: BufRead + Send + 'static, W: Write>(
                             )?;
                             relay.client_out.flush()?;
                         }
-                        UpstreamWait::Eof => break,
+                        UpstreamWait::Eof => {
+                            let _ = relay
+                                .cancel_tracker
+                                .complete_request(&ClientScope::SingleClient, &clean_req.id);
+                            break;
+                        }
                     }
                 }
             }
@@ -589,6 +695,7 @@ pub fn run_stdio_proxy_with_timeout<R: BufRead + Send + 'static, W: Write>(
             queued_client_lines: VecDeque::new(),
             timed_out_ids: HashSet::new(),
             timed_out_order: VecDeque::new(),
+            cancel_tracker: InFlightCancelTracker::new(),
             client_eof: false,
             upstream_eof: false,
         };
@@ -606,7 +713,18 @@ pub fn run_stdio_proxy_with_timeout<R: BufRead + Send + 'static, W: Write>(
             };
 
             match msg {
-                JsonRpcMessage::Notification(_) | JsonRpcMessage::Response(_) => {
+                JsonRpcMessage::Notification(notif) => {
+                    if let Some(req_id) = extract_cancelled_request_id(&notif) {
+                        let _ = relay
+                            .cancel_tracker
+                            .handle_client_cancel(&ClientScope::SingleClient, &req_id);
+                    }
+                    if writeln!(relay.up_in, "{line}").is_err() || relay.up_in.flush().is_err() {
+                        break;
+                    }
+                    relay.drain_ready_upstream()?;
+                }
+                JsonRpcMessage::Response(_) => {
                     if writeln!(relay.up_in, "{line}").is_err() || relay.up_in.flush().is_err() {
                         break;
                     }
@@ -618,29 +736,69 @@ pub fn run_stdio_proxy_with_timeout<R: BufRead + Send + 'static, W: Write>(
                     });
                     let clean_req = strip_internal_chaos_params(&req);
 
+                    if relay
+                        .cancel_tracker
+                        .register_in_flight(
+                            ClientScope::SingleClient,
+                            clean_req.id.clone(),
+                            clean_req.method.clone(),
+                        )
+                        .is_err()
+                    {
+                        let err_resp = JsonRpcResponse::error(
+                            clean_req.id,
+                            JsonRpcError::new(
+                                McpErrorCode::INTERNAL_ERROR,
+                                "maximum concurrent in-flight requests (1024) reached",
+                                Some(json!({"status": 503})),
+                            ),
+                        );
+                        writeln!(
+                            relay.client_out,
+                            "{}",
+                            serde_json::to_string(&err_resp)
+                                .map_err(|e| ProxyError::Protocol(e.to_string()))?
+                        )?;
+                        relay.client_out.flush()?;
+                        continue;
+                    }
+
                     if clean_req.method != "tools/call" {
                         let clean_line = serde_json::to_string(&clean_req)
                             .map_err(|e| ProxyError::Protocol(e.to_string()))?;
                         if writeln!(relay.up_in, "{clean_line}").is_err()
                             || relay.up_in.flush().is_err()
                         {
+                            let _ = relay
+                                .cancel_tracker
+                                .complete_request(&ClientScope::SingleClient, &clean_req.id);
                             break;
                         }
                         match relay.wait_for_response(&clean_req.id, upstream_timeout)? {
                             UpstreamWait::Matched(resp_line, resp) => {
-                                record_pair(&mut recorder, &clean_req, &resp);
-                                if clean_req.method == "initialize" {
-                                    if let Some(ref res) = resp.result {
-                                        session.update_initialize_result(res.clone());
+                                let was_cancelled = relay
+                                    .cancel_tracker
+                                    .complete_request(&ClientScope::SingleClient, &clean_req.id);
+                                if was_cancelled {
+                                    session.record_suppressed_ghost_response();
+                                } else {
+                                    record_pair(&mut recorder, &clean_req, &resp);
+                                    if clean_req.method == "initialize" {
+                                        if let Some(ref res) = resp.result {
+                                            session.update_initialize_result(res.clone());
+                                        }
+                                    } else if clean_req.method == "tools/list" {
+                                        let discovered = recorder.clone().finish().tools;
+                                        session.update_tools(discovered);
                                     }
-                                } else if clean_req.method == "tools/list" {
-                                    let discovered = recorder.clone().finish().tools;
-                                    session.update_tools(discovered);
+                                    writeln!(relay.client_out, "{resp_line}")?;
+                                    relay.client_out.flush()?;
                                 }
-                                writeln!(relay.client_out, "{resp_line}")?;
-                                relay.client_out.flush()?;
                             }
                             UpstreamWait::TimedOut => {
+                                let _ = relay
+                                    .cancel_tracker
+                                    .complete_request(&ClientScope::SingleClient, &clean_req.id);
                                 let err_resp = JsonRpcResponse::error(
                                     clean_req.id,
                                     JsonRpcError::new(
@@ -657,7 +815,12 @@ pub fn run_stdio_proxy_with_timeout<R: BufRead + Send + 'static, W: Write>(
                                 )?;
                                 relay.client_out.flush()?;
                             }
-                            UpstreamWait::Eof => break,
+                            UpstreamWait::Eof => {
+                                let _ = relay
+                                    .cancel_tracker
+                                    .complete_request(&ClientScope::SingleClient, &clean_req.id);
+                                break;
+                            }
                         }
                         continue;
                     }
@@ -675,19 +838,28 @@ pub fn run_stdio_proxy_with_timeout<R: BufRead + Send + 'static, W: Write>(
                         .cloned()
                         .unwrap_or_else(|| json!({}));
 
+                    let was_cancelled;
                     let dispatch = match session.begin_live_tool_call(
                         clean_req.id.clone(),
                         tool_name,
                         &args,
                         now_ms,
                     ) {
-                        LiveCallPlan::ShortCircuit(d) => d,
+                        LiveCallPlan::ShortCircuit(d) => {
+                            was_cancelled = relay
+                                .cancel_tracker
+                                .complete_request(&ClientScope::SingleClient, &clean_req.id);
+                            d
+                        }
                         LiveCallPlan::ForwardToUpstream(pending) => {
                             let clean_line = serde_json::to_string(&clean_req)
                                 .map_err(|e| ProxyError::Protocol(e.to_string()))?;
                             let upstream_outcome = if writeln!(relay.up_in, "{clean_line}").is_err()
                                 || relay.up_in.flush().is_err()
                             {
+                                was_cancelled = relay
+                                    .cancel_tracker
+                                    .complete_request(&ClientScope::SingleClient, &clean_req.id);
                                 Err(JsonRpcError::new(
                                     McpErrorCode::GATEWAY_ERROR,
                                     "upstream stdin closed before accepting request",
@@ -696,6 +868,10 @@ pub fn run_stdio_proxy_with_timeout<R: BufRead + Send + 'static, W: Write>(
                             } else {
                                 match relay.wait_for_response(&clean_req.id, upstream_timeout)? {
                                     UpstreamWait::Matched(_, resp) => {
+                                        was_cancelled = relay.cancel_tracker.complete_request(
+                                            &ClientScope::SingleClient,
+                                            &clean_req.id,
+                                        );
                                         record_pair(&mut recorder, &clean_req, &resp);
                                         if let Some(res) = resp.result {
                                             Ok(res)
@@ -709,22 +885,39 @@ pub fn run_stdio_proxy_with_timeout<R: BufRead + Send + 'static, W: Write>(
                                             ))
                                         }
                                     }
-                                    UpstreamWait::TimedOut => Err(JsonRpcError::new(
-                                        McpErrorCode::GATEWAY_TIMEOUT,
-                                        "upstream timed out waiting for tools/call response",
-                                        Some(json!({"status": 504})),
-                                    )),
-                                    UpstreamWait::Eof => Err(JsonRpcError::new(
-                                        McpErrorCode::GATEWAY_ERROR,
-                                        "upstream closed stdout before replying",
-                                        Some(json!({"status": 502})),
-                                    )),
+                                    UpstreamWait::TimedOut => {
+                                        was_cancelled = relay.cancel_tracker.complete_request(
+                                            &ClientScope::SingleClient,
+                                            &clean_req.id,
+                                        );
+                                        Err(JsonRpcError::new(
+                                            McpErrorCode::GATEWAY_TIMEOUT,
+                                            "upstream timed out waiting for tools/call response",
+                                            Some(json!({"status": 504})),
+                                        ))
+                                    }
+                                    UpstreamWait::Eof => {
+                                        was_cancelled = relay.cancel_tracker.complete_request(
+                                            &ClientScope::SingleClient,
+                                            &clean_req.id,
+                                        );
+                                        Err(JsonRpcError::new(
+                                            McpErrorCode::GATEWAY_ERROR,
+                                            "upstream closed stdout before replying",
+                                            Some(json!({"status": 502})),
+                                        ))
+                                    }
                                 }
                             };
 
                             session.complete_live_tool_call(pending, upstream_outcome)
                         }
                     };
+
+                    if was_cancelled {
+                        session.record_suppressed_ghost_response();
+                        continue;
+                    }
 
                     match dispatch {
                         SessionDispatch::JsonRpc { response, .. } => {
