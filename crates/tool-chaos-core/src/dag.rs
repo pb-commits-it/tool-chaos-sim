@@ -4,7 +4,7 @@
 //! node-ID causal barriers (`AllSucceeded`, `Quorum`, `FailFastCancel`), shared rate-limit
 //! buckets, cross-tool causal fault cascades, and shared-resource OCC contention.
 
-use crate::cassette::Cassette;
+use crate::cassette::{is_idempotency_key_name, Cassette};
 use crate::fault::{
     extract_resource_id, ExpectedResolution, FaultAction, FaultMachine, FaultRule, FaultSchedule,
     FaultState, FaultType,
@@ -1137,7 +1137,7 @@ impl DagSession {
         let mut args = args_override.cloned().unwrap_or_else(|| node.args.clone());
         if let Some(ref key) = node.idempotency_key {
             if let Some(obj) = args.as_object_mut() {
-                if !obj.contains_key("idempotency_key") && !obj.contains_key("idempotencyKey") {
+                if !obj.keys().any(|k| is_idempotency_key_name(k)) {
                     obj.insert("idempotency_key".to_string(), Value::String(key.clone()));
                 }
             }
@@ -1250,7 +1250,7 @@ impl DagSession {
         }
 
         if let Some(dec) = cascade_decision {
-            if dec.retry_after_violated {
+            if step_bucket_violated || dec.retry_after_violated {
                 self.deduped_backoff_violations = self.deduped_backoff_violations.saturating_add(1);
             }
             self.arm_cascades(&node.tool, dec.fault_state);
@@ -1353,6 +1353,9 @@ impl DagSession {
         }
 
         if let Some(current_etag) = contention_412 {
+            if step_bucket_violated {
+                self.deduped_backoff_violations = self.deduped_backoff_violations.saturating_add(1);
+            }
             self.arm_cascades(&node.tool, FaultState::StaleEtag412);
             let next_status = if attempts_after > node.max_retries {
                 NodeStatus::TerminalFailed

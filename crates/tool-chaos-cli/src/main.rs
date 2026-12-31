@@ -1117,6 +1117,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             if let Some(ms) = min_score {
                 gate_policy.min_score = ms;
             }
+            gate_policy
+                .validate()
+                .map_err(|e| format!("invalid gate policy: {e}"))?;
 
             let scorecard = build_scorecard(&suite_report, &runtime, &gate_policy)
                 .map_err(|e| format!("build scorecard: {e}"))?;

@@ -482,3 +482,106 @@ fn cli_fuzz_300_cases_is_deterministic_and_strict() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_scorecard_rejects_non_finite_and_out_of_range_thresholds_fail_closed() {
+    let bin = env!("CARGO_BIN_EXE_tool-chaos-sim");
+    let tmp = std::env::temp_dir().join(format!(
+        "tool-chaos-cli-scorecard-invalid-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    let suite_path = tmp.join("suite.json");
+    let suite_out = Command::new(bin)
+        .args([
+            "suite",
+            "--scenarios",
+            "10",
+            "--seed",
+            "20261223",
+            "--runtime",
+            "resilient",
+            "--omit-timing",
+            "--output",
+            suite_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run suite");
+    assert!(suite_out.status.success());
+
+    for bad_arg in [
+        "--min-score=NaN",
+        "--min-score=inf",
+        "--min-score=-inf",
+        "--min-score=-1",
+        "--min-score=101",
+    ] {
+        let out = Command::new(bin)
+            .args([
+                "scorecard",
+                "--input",
+                suite_path.to_str().unwrap(),
+                "--runtime",
+                "resilient",
+                bad_arg,
+                "--enforce-gate",
+            ])
+            .output()
+            .expect("run scorecard invalid min-score");
+        assert!(
+            !out.status.success(),
+            "{bad_arg} --enforce-gate must fail closed (got status {:?})",
+            out.status.code()
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("invalid gate policy"),
+            "{bad_arg} must be rejected by gate policy validation, stderr={stderr}"
+        );
+    }
+
+    // Space-separated `--min-score NaN --enforce-gate` must also fail closed.
+    let nan_space = Command::new(bin)
+        .args([
+            "scorecard",
+            "--input",
+            suite_path.to_str().unwrap(),
+            "--runtime",
+            "resilient",
+            "--min-score",
+            "NaN",
+            "--enforce-gate",
+        ])
+        .output()
+        .expect("run scorecard space-separated NaN");
+    assert!(!nan_space.status.success());
+    assert!(String::from_utf8_lossy(&nan_space.stderr).contains("invalid gate policy"));
+
+    let bad_policy_path = tmp.join("bad_policy.json");
+    std::fs::write(
+        &bad_policy_path,
+        r#"{"min_score": 90.0, "max_p95_retry_amplification": -0.5}"#,
+    )
+    .expect("write bad policy");
+    let bad_pol_out = Command::new(bin)
+        .args([
+            "scorecard",
+            "--input",
+            suite_path.to_str().unwrap(),
+            "--runtime",
+            "resilient",
+            "--policy",
+            bad_policy_path.to_str().unwrap(),
+            "--enforce-gate",
+        ])
+        .output()
+        .expect("run scorecard bad policy json");
+    assert!(
+        !bad_pol_out.status.success(),
+        "negative max_p95_retry_amplification policy must fail closed"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

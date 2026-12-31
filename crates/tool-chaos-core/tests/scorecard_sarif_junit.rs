@@ -4,9 +4,10 @@ use tool_chaos_core::fault::ExpectedResolution;
 use tool_chaos_core::invariants::{InvariantConfig, ViolationKind};
 use tool_chaos_core::metrics::{ScenarioReport, SuiteReport, SuiteRuntimeMode, TransitionCoverage};
 use tool_chaos_core::scorecard::{
-    build_scorecard, escape_xml_attr, escape_xml_text, is_xml_1_0_char, render_junit_xml,
-    render_sarif_2_1_0, rfc3986_percent_encode_segment, sarif_scenario_relative_uri, GatePolicy,
-    SARIF_FINGERPRINT_KEY, SARIF_RULES, SARIF_SCHEMA_URL,
+    build_scorecard, escape_xml_attr, escape_xml_text, evaluate_gate, is_xml_1_0_char,
+    render_junit_xml, render_sarif_2_1_0, rfc3986_percent_encode_segment,
+    sarif_scenario_relative_uri, GatePolicy, ScorecardError, SARIF_FINGERPRINT_KEY, SARIF_RULES,
+    SARIF_SCHEMA_URL,
 };
 use tool_chaos_core::suite::{run_chaos_suite, SuiteConfig};
 
@@ -326,4 +327,121 @@ fn xml_1_0_escaper_drops_disallowed_code_points_and_preserves_attr_and_text_whit
 
     let attr_esc = escape_xml_attr(hostile);
     assert_eq!(attr_esc, "a&lt;b&amp;c&gt;d&quot;e&apos;f&#9;&#10;&#13;g");
+}
+
+#[test]
+fn gate_policy_rejects_non_finite_and_out_of_range_thresholds_fail_closed() {
+    let report = run_chaos_suite(&SuiteConfig {
+        scenarios: 50,
+        seed: 20_261_223,
+        runtime_mode: SuiteRuntimeMode::Compare,
+        invariants: InvariantConfig::default(),
+        include_scenario_details: false,
+    });
+    let valid_card =
+        build_scorecard(&report, "resilient", &GatePolicy::default()).expect("valid scorecard");
+    assert!(valid_card.gate.passed);
+
+    let invalid_policies: Vec<(&str, GatePolicy)> = vec![
+        (
+            "min_score",
+            GatePolicy {
+                min_score: f64::NAN,
+                ..GatePolicy::default()
+            },
+        ),
+        (
+            "min_score",
+            GatePolicy {
+                min_score: f64::INFINITY,
+                ..GatePolicy::default()
+            },
+        ),
+        (
+            "min_score",
+            GatePolicy {
+                min_score: f64::NEG_INFINITY,
+                ..GatePolicy::default()
+            },
+        ),
+        (
+            "min_score",
+            GatePolicy {
+                min_score: -0.1,
+                ..GatePolicy::default()
+            },
+        ),
+        (
+            "min_score",
+            GatePolicy {
+                min_score: 100.1,
+                ..GatePolicy::default()
+            },
+        ),
+        (
+            "min_pass_rate_pct",
+            GatePolicy {
+                min_pass_rate_pct: f64::NAN,
+                ..GatePolicy::default()
+            },
+        ),
+        (
+            "min_coverage_pct",
+            GatePolicy {
+                min_coverage_pct: -1.0,
+                ..GatePolicy::default()
+            },
+        ),
+        (
+            "max_wasted_token_ratio_pct",
+            GatePolicy {
+                max_wasted_token_ratio_pct: 101.0,
+                ..GatePolicy::default()
+            },
+        ),
+        (
+            "max_p95_retry_amplification",
+            GatePolicy {
+                max_p95_retry_amplification: f64::NAN,
+                ..GatePolicy::default()
+            },
+        ),
+        (
+            "max_p95_retry_amplification",
+            GatePolicy {
+                max_p95_retry_amplification: f64::INFINITY,
+                ..GatePolicy::default()
+            },
+        ),
+        (
+            "max_p95_retry_amplification",
+            GatePolicy {
+                max_p95_retry_amplification: -0.5,
+                ..GatePolicy::default()
+            },
+        ),
+    ];
+
+    for (expected_field, policy) in invalid_policies {
+        let val_err = policy
+            .validate()
+            .expect_err("invalid policy must fail validate()");
+        assert!(
+            matches!(val_err, ScorecardError::InvalidGatePolicy { ref field, .. } if field == expected_field),
+            "expected InvalidGatePolicy for {expected_field}, got {val_err:?}"
+        );
+
+        let build_err = build_scorecard(&report, "resilient", &policy)
+            .expect_err("invalid policy must fail build_scorecard()");
+        assert!(
+            matches!(build_err, ScorecardError::InvalidGatePolicy { ref field, .. } if field == expected_field),
+            "expected InvalidGatePolicy from build_scorecard for {expected_field}, got {build_err:?}"
+        );
+
+        let eval = evaluate_gate(&valid_card, &policy);
+        assert!(
+            !eval.passed && !eval.failures.is_empty(),
+            "evaluate_gate must fail closed on invalid policy for {expected_field}: {eval:?}"
+        );
+    }
 }

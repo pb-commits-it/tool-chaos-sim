@@ -431,6 +431,32 @@ impl SseProxyHandle {
             .build_session_report()
     }
 
+    /// Polls until `(scope, id)` is registered as in flight on this proxy or `timeout` elapses.
+    #[must_use]
+    pub(crate) fn wait_until_in_flight(
+        &self,
+        scope: &ClientScope,
+        id: &crate::protocol::JsonRpcId,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let active = {
+                let tracker = self
+                    .state
+                    .cancel_tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                tracker.is_in_flight(scope, id)
+            };
+            if active {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        false
+    }
+
     /// Gracefully stops the listener, waits briefly for in-flight requests to drain,
     /// flushes recorded cassettes/reports (propagating I/O errors), and returns [`SessionReport`].
     pub fn shutdown_checked(mut self) -> Result<SessionReport, ProxyError> {
@@ -778,14 +804,14 @@ fn handle_classic_post_message(req: &HttpRequest, state: &SharedState) -> HttpRe
             };
 
             if was_cancelled {
-                {
-                    let mut sess = state
-                        .session
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    sess.record_suppressed_ghost_response();
-                }
                 if state.stream_profile.emit_lsp_cancelled_error {
+                    {
+                        let mut sess = state
+                            .session
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        sess.record_suppressed_ghost_response();
+                    }
                     let cancel_resp = JsonRpcResponse::error(
                         clean_req.id,
                         JsonRpcError::new(
@@ -799,6 +825,13 @@ fn handle_classic_post_message(req: &HttpRequest, state: &SharedState) -> HttpRe
                     return HttpResponse::text(202, "accepted");
                 }
                 if !state.stream_profile.emit_ghost_after_cancel {
+                    {
+                        let mut sess = state
+                            .session
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        sess.record_suppressed_ghost_response();
+                    }
                     return HttpResponse::text(202, "accepted");
                 }
             }
@@ -964,14 +997,14 @@ fn handle_streamable_post_mcp(req: &HttpRequest, state: &SharedState) -> HttpRes
             };
 
             if was_cancelled {
-                {
-                    let mut sess = state
-                        .session
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    sess.record_suppressed_ghost_response();
-                }
                 if state.stream_profile.emit_lsp_cancelled_error {
+                    {
+                        let mut sess = state
+                            .session
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        sess.record_suppressed_ghost_response();
+                    }
                     let cancel_resp = JsonRpcResponse::error(
                         clean_req.id,
                         JsonRpcError::new(
@@ -987,6 +1020,13 @@ fn handle_streamable_post_mcp(req: &HttpRequest, state: &SharedState) -> HttpRes
                     );
                 }
                 if !state.stream_profile.emit_ghost_after_cancel {
+                    {
+                        let mut sess = state
+                            .session
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        sess.record_suppressed_ghost_response();
+                    }
                     return HttpResponse::text(202, "accepted");
                 }
             }

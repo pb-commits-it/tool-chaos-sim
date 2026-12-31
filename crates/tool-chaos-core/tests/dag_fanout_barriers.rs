@@ -6,7 +6,7 @@ use tool_chaos_core::dag::{
     NodeStatus, MAX_DAG_BARRIERS, MAX_DAG_CLI_SCENARIOS, MAX_DAG_EDGES, MAX_DAG_NODES,
     MAX_DAG_NODE_RETRIES, MAX_DAG_SPEC_BYTES,
 };
-use tool_chaos_core::fault::{ExpectedResolution, FaultRule, FaultSchedule, FaultType};
+use tool_chaos_core::fault::{ExpectedResolution, FaultRule, FaultSchedule, FaultState, FaultType};
 use tool_chaos_core::metrics::SuiteRuntimeMode;
 use tool_chaos_core::suite::demo_ops_cassette;
 
@@ -601,4 +601,204 @@ fn checked_in_dag_fanout_barrier_fixture_validates_and_runs_cleanly() {
     .expect("run custom dag fixture");
     assert_eq!(report.resilient.as_ref().unwrap().passed_scenarios, 1);
     assert_eq!(report.naive.as_ref().unwrap().failed_scenarios, 1);
+}
+
+#[test]
+fn dag_deduped_backoff_violations_counts_shared_bucket_on_cascade_and_occ_early_returns() {
+    // 1. Cascade early return after burst_count == 0 shared bucket violation
+    let cascade_spec = DagSpec {
+        name: "cascade_backoff_dedup".to_string(),
+        nodes: vec![
+            DagNode {
+                max_retries: 4,
+                ..simple_node("s1", "search_orders", vec![])
+            },
+            DagNode {
+                max_retries: 4,
+                ..simple_node("g1", "get_order", vec![])
+            },
+        ],
+        barriers: vec![],
+        cross_tool_faults: vec![
+            CrossToolFaultRule::SharedRateLimitBucket {
+                bucket_id: "shared_quota".to_string(),
+                tools: vec!["search_orders".to_string(), "get_order".to_string()],
+                burst_count: 0,
+                retry_after_ms: 500,
+            },
+            CrossToolFaultRule::CausalCascade {
+                trigger_tool: "search_orders".to_string(),
+                on_fault: FaultState::RateLimited429,
+                target_tool: "get_order".to_string(),
+                injected: FaultType::TransientGatewayDrop {
+                    http_status: 503,
+                    fail_attempts: 1,
+                    commit_before_drop: false,
+                },
+            },
+        ],
+        expected_resolution: ExpectedResolution::MustRecover,
+    };
+    let sched = FaultSchedule::named(
+        "trigger_429",
+        vec![FaultRule::for_tool(
+            "search_orders",
+            FaultType::RateLimitStorm {
+                burst_count: 1,
+                retry_after_ms: 500,
+            },
+        )],
+        ExpectedResolution::MustRecover,
+    );
+    let mut cascade_sess = DagSession::new(
+        demo_ops_cassette(),
+        cascade_spec.validate().expect("valid cascade spec"),
+        sched,
+        101,
+        DagConfig::default(),
+    );
+    // Step 0: underlying 429 on search_orders arms shared bucket (deadline=500) & cascade on get_order
+    let c0 = cascade_sess.execute_node("s1", None, 0).expect("c0");
+    assert_eq!(c0.http_status, 429);
+    // Step 1: get_order at t=10 violates burst_count==0 shared bucket, then hits cascade 503 early return
+    let c1 = cascade_sess.execute_node("g1", None, 10).expect("c1");
+    assert_eq!(c1.http_status, 503);
+    let cascade_rep = cascade_sess.finalize("cascade-dedup", "backoff", "naive");
+    assert_eq!(cascade_rep.shared_bucket_violations, 1);
+    assert_eq!(
+        cascade_rep.deduped_backoff_violations, 1,
+        "cascade early return must record shared bucket violation in deduped_backoff_violations"
+    );
+
+    // 2. OCC contention 412 early return after burst_count == 0 shared bucket violation
+    let occ_spec = DagSpec {
+        name: "occ_backoff_dedup".to_string(),
+        nodes: vec![
+            DagNode {
+                max_retries: 4,
+                args: json!({"order_id": "ord-occ-1", "status": "approved", "etag": "v1"}),
+                ..simple_node("u1", "update_order", vec![])
+            },
+            DagNode {
+                max_retries: 4,
+                args: json!({"order_id": "ord-occ-1", "status": "shipped", "etag": "v1"}),
+                ..simple_node("u2", "update_order", vec![])
+            },
+        ],
+        barriers: vec![],
+        cross_tool_faults: vec![
+            CrossToolFaultRule::SharedRateLimitBucket {
+                bucket_id: "writer_quota".to_string(),
+                tools: vec!["update_order".to_string()],
+                burst_count: 0,
+                retry_after_ms: 500,
+            },
+            CrossToolFaultRule::SharedResourceContention {
+                resource_id: "ord-occ-1".to_string(),
+                writers: vec!["update_order".to_string()],
+                initial_version: 1,
+            },
+        ],
+        expected_resolution: ExpectedResolution::MustRecover,
+    };
+    let occ_sched = FaultSchedule::named(
+        "writer_429",
+        vec![FaultRule::for_tool(
+            "update_order",
+            FaultType::RateLimitStorm {
+                burst_count: 1,
+                retry_after_ms: 500,
+            },
+        )],
+        ExpectedResolution::MustRecover,
+    );
+    let mut occ_sess = DagSession::new(
+        demo_ops_cassette(),
+        occ_spec.validate().expect("valid occ spec"),
+        occ_sched,
+        102,
+        DagConfig::default(),
+    );
+    // Step 0: u1 advances shared version v1 -> v2 and triggers underlying 429 (bucket deadline = 500)
+    let o0 = occ_sess.execute_node("u1", None, 0).expect("o0");
+    assert_eq!(o0.http_status, 429);
+    // Step 1: u2 at t=10 with stale etag v1 violates burst_count==0 shared bucket, then hits 412 early return
+    let o1 = occ_sess.execute_node("u2", None, 10).expect("o1");
+    assert_eq!(o1.http_status, 412);
+    let occ_rep = occ_sess.finalize("occ-dedup", "backoff", "naive");
+    assert_eq!(occ_rep.shared_bucket_violations, 1);
+    assert_eq!(
+        occ_rep.deduped_backoff_violations, 1,
+        "OCC 412 early return must record shared bucket violation in deduped_backoff_violations"
+    );
+}
+
+#[test]
+fn dag_key_injection_recognizes_case_insensitive_idempotency_key_names() {
+    let mut cassette = demo_ops_cassette();
+    for tool in &mut cassette.tools {
+        if tool.name == "create_invoice" {
+            if let Some(obj) = tool.input_schema.as_object_mut() {
+                obj.insert("additionalProperties".to_string(), json!(true));
+            }
+        }
+    }
+
+    let spec = DagSpec {
+        name: "upper_idem_key".to_string(),
+        nodes: vec![
+            DagNode {
+                id: "inv1".to_string(),
+                tool: "create_invoice".to_string(),
+                args: json!({
+                    "account_id": "acct-1",
+                    "amount_cents": 1500,
+                    "IDEMPOTENCY_KEY": "upper-1"
+                }),
+                depends_on: vec![],
+                idempotency_key: Some("node-1".to_string()),
+                compensating_tool: None,
+                max_retries: 2,
+            },
+            DagNode {
+                id: "inv2".to_string(),
+                tool: "create_invoice".to_string(),
+                args: json!({
+                    "account_id": "acct-2",
+                    "amount_cents": 2500,
+                    "IdempotencyKey": "mixed-2"
+                }),
+                depends_on: vec![],
+                idempotency_key: Some("node-2".to_string()),
+                compensating_tool: None,
+                max_retries: 2,
+            },
+        ],
+        barriers: vec![],
+        cross_tool_faults: vec![],
+        expected_resolution: ExpectedResolution::MustRecover,
+    };
+    let mut sess = DagSession::new(
+        cassette,
+        spec.validate().expect("valid spec"),
+        FaultSchedule::named("clean", vec![], ExpectedResolution::MustRecover),
+        103,
+        DagConfig::default(),
+    );
+    let r1 = sess.execute_node("inv1", None, 0).expect("execute inv1");
+    assert_eq!(
+        r1.http_status, 200,
+        "existing uppercase IDEMPOTENCY_KEY must prevent duplicate node key injection and 409 conflict: {r1:?}"
+    );
+    assert_eq!(r1.node_status, NodeStatus::Succeeded);
+
+    let r2 = sess.execute_node("inv2", None, 10).expect("execute inv2");
+    assert_eq!(
+        r2.http_status, 200,
+        "existing mixed-case IdempotencyKey must prevent duplicate node key injection and 409 conflict: {r2:?}"
+    );
+    assert_eq!(r2.node_status, NodeStatus::Succeeded);
+
+    let rep = sess.finalize("upper-idem", "idempotency", "resilient");
+    assert!(rep.passed);
 }

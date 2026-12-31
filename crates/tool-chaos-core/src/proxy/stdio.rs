@@ -162,6 +162,7 @@ struct BidirectionalRelay<'a, W: Write> {
     up_in: &'a mut ChildStdin,
     client_out: &'a mut W,
     queued_client_lines: VecDeque<String>,
+    queued_registered_ids: HashSet<JsonRpcId>,
     timed_out_ids: HashSet<JsonRpcId>,
     timed_out_order: VecDeque<JsonRpcId>,
     cancel_tracker: InFlightCancelTracker,
@@ -250,11 +251,38 @@ impl<W: Write> BidirectionalRelay<'_, W> {
         Ok(())
     }
 
+    /// Flushes any queued `notifications/cancelled` targeting `request_id` right after `request_id`
+    /// has been written to `up_in`, preserving client ordering (never sending a cancel ahead of its
+    /// target request) while delivering cancellations promptly to the upstream server.
+    fn flush_queued_cancels_for(&mut self, request_id: &JsonRpcId) -> Result<(), ProxyError> {
+        let mut remaining = VecDeque::with_capacity(self.queued_client_lines.len());
+        let mut matching = Vec::new();
+        while let Some(line) = self.queued_client_lines.pop_front() {
+            let is_match = matches!(
+                JsonRpcMessage::parse_line(&line),
+                Ok(JsonRpcMessage::Notification(ref notif))
+                    if extract_cancelled_request_id(notif).as_ref() == Some(request_id)
+            );
+            if is_match {
+                matching.push(line);
+            } else {
+                remaining.push_back(line);
+            }
+        }
+        self.queued_client_lines = remaining;
+        for cancel_line in matching {
+            writeln!(self.up_in, "{cancel_line}")?;
+            self.up_in.flush()?;
+        }
+        Ok(())
+    }
+
     /// Waits for the upstream `JsonRpcResponse` whose `id == expected_id`, while concurrently:
     /// - forwarding valid upstream notifications & server->client requests (`sampling/createMessage`,
     ///   `roots/list`, elicitation) immediately to `client_out`
     /// - reading `client_rx` so client `JsonRpcMessage::Response` replies reach `up_in` without deadlocking
-    /// - queueing new client requests for subsequent processing
+    /// - tracking queued pipelined client requests as pending/in-flight so cancellations for queued
+    ///   requests are recorded accurately and never reordered ahead of their target request
     /// - filtering stray non-JSON debug lines and stale late responses for timed-out IDs
     fn wait_for_response(
         &mut self,
@@ -277,6 +305,15 @@ impl<W: Write> BidirectionalRelay<'_, W> {
                                             &ClientScope::SingleClient,
                                             &req_id,
                                         );
+                                        if self.queued_registered_ids.contains(&req_id) {
+                                            // Keep cancel ordered behind its still-queued request.
+                                            self.queued_client_lines.push_back(cline);
+                                            continue;
+                                        }
+                                    } else if !self.queued_client_lines.is_empty() {
+                                        // Preserve client ordering relative to queued requests.
+                                        self.queued_client_lines.push_back(cline);
+                                        continue;
                                     }
                                     writeln!(self.up_in, "{cline}")?;
                                     self.up_in.flush()?;
@@ -285,7 +322,35 @@ impl<W: Write> BidirectionalRelay<'_, W> {
                                     writeln!(self.up_in, "{cline}")?;
                                     self.up_in.flush()?;
                                 }
-                                Ok(JsonRpcMessage::Request(_)) => {
+                                Ok(JsonRpcMessage::Request(queued_req)) => {
+                                    let clean_queued = strip_internal_chaos_params(&queued_req);
+                                    if self
+                                        .cancel_tracker
+                                        .register_in_flight(
+                                            ClientScope::SingleClient,
+                                            clean_queued.id.clone(),
+                                            clean_queued.method.clone(),
+                                        )
+                                        .is_err()
+                                    {
+                                        let err_resp = JsonRpcResponse::error(
+                                            clean_queued.id,
+                                            JsonRpcError::new(
+                                                McpErrorCode::INTERNAL_ERROR,
+                                                "maximum concurrent in-flight requests (1024) reached",
+                                                Some(json!({"status": 503})),
+                                            ),
+                                        );
+                                        writeln!(
+                                            self.client_out,
+                                            "{}",
+                                            serde_json::to_string(&err_resp)
+                                                .map_err(|e| ProxyError::Protocol(e.to_string()))?
+                                        )?;
+                                        self.client_out.flush()?;
+                                        continue;
+                                    }
+                                    self.queued_registered_ids.insert(clean_queued.id);
                                     self.queued_client_lines.push_back(cline);
                                 }
                                 Err(err) => {
@@ -494,6 +559,7 @@ pub fn run_stdio_record<R: BufRead + Send + 'static, W: Write>(
             up_in: &mut up_in,
             client_out,
             queued_client_lines: VecDeque::new(),
+            queued_registered_ids: HashSet::new(),
             timed_out_ids: HashSet::new(),
             timed_out_order: VecDeque::new(),
             cancel_tracker: InFlightCancelTracker::new(),
@@ -533,14 +599,16 @@ pub fn run_stdio_record<R: BufRead + Send + 'static, W: Write>(
                 }
                 JsonRpcMessage::Request(req) => {
                     let clean_req = strip_internal_chaos_params(&req);
-                    if relay
-                        .cancel_tracker
-                        .register_in_flight(
-                            ClientScope::SingleClient,
-                            clean_req.id.clone(),
-                            clean_req.method.clone(),
-                        )
-                        .is_err()
+                    let was_pre_registered = relay.queued_registered_ids.remove(&clean_req.id);
+                    if !was_pre_registered
+                        && relay
+                            .cancel_tracker
+                            .register_in_flight(
+                                ClientScope::SingleClient,
+                                clean_req.id.clone(),
+                                clean_req.method.clone(),
+                            )
+                            .is_err()
                     {
                         let err_resp = JsonRpcResponse::error(
                             clean_req.id,
@@ -569,6 +637,7 @@ pub fn run_stdio_record<R: BufRead + Send + 'static, W: Write>(
                             .complete_request(&ClientScope::SingleClient, &clean_req.id);
                         break;
                     }
+                    let _ = relay.flush_queued_cancels_for(&clean_req.id);
 
                     match relay.wait_for_response(&clean_req.id, UPSTREAM_READ_TIMEOUT)? {
                         UpstreamWait::Matched(resp_line, resp) => {
@@ -693,6 +762,7 @@ pub fn run_stdio_proxy_with_timeout<R: BufRead + Send + 'static, W: Write>(
             up_in: &mut up_in,
             client_out,
             queued_client_lines: VecDeque::new(),
+            queued_registered_ids: HashSet::new(),
             timed_out_ids: HashSet::new(),
             timed_out_order: VecDeque::new(),
             cancel_tracker: InFlightCancelTracker::new(),
@@ -736,14 +806,16 @@ pub fn run_stdio_proxy_with_timeout<R: BufRead + Send + 'static, W: Write>(
                     });
                     let clean_req = strip_internal_chaos_params(&req);
 
-                    if relay
-                        .cancel_tracker
-                        .register_in_flight(
-                            ClientScope::SingleClient,
-                            clean_req.id.clone(),
-                            clean_req.method.clone(),
-                        )
-                        .is_err()
+                    let was_pre_registered = relay.queued_registered_ids.remove(&clean_req.id);
+                    if !was_pre_registered
+                        && relay
+                            .cancel_tracker
+                            .register_in_flight(
+                                ClientScope::SingleClient,
+                                clean_req.id.clone(),
+                                clean_req.method.clone(),
+                            )
+                            .is_err()
                     {
                         let err_resp = JsonRpcResponse::error(
                             clean_req.id,
@@ -774,6 +846,7 @@ pub fn run_stdio_proxy_with_timeout<R: BufRead + Send + 'static, W: Write>(
                                 .complete_request(&ClientScope::SingleClient, &clean_req.id);
                             break;
                         }
+                        let _ = relay.flush_queued_cancels_for(&clean_req.id);
                         match relay.wait_for_response(&clean_req.id, upstream_timeout)? {
                             UpstreamWait::Matched(resp_line, resp) => {
                                 let was_cancelled = relay
@@ -866,6 +939,7 @@ pub fn run_stdio_proxy_with_timeout<R: BufRead + Send + 'static, W: Write>(
                                     Some(json!({"status": 502})),
                                 ))
                             } else {
+                                let _ = relay.flush_queued_cancels_for(&clean_req.id);
                                 match relay.wait_for_response(&clean_req.id, upstream_timeout)? {
                                     UpstreamWait::Matched(_, resp) => {
                                         was_cancelled = relay.cancel_tracker.complete_request(

@@ -93,11 +93,22 @@ fn stream_probe_suite_passes_all_ten_probes_deterministically() {
         r1.probes
     );
     assert_eq!(r1.resilient_failed, 0);
-    assert!(
-        r1.naive_failed >= 8,
-        "naive stream client should fail streaming chaos probes, got naive_failed={}",
-        r1.naive_failed
+    assert_eq!(
+        r1.naive_passed, 0,
+        "naive stream client must fail all 10 live chaos probes: {:?}",
+        r1.probes
     );
+    assert_eq!(r1.naive_failed, 10);
+
+    let sse_only = run_stream_probe_suite(20_261_223, ProbeTransportFilter::Sse, true);
+    assert_eq!(sse_only.total_probes, 5);
+    assert_eq!(sse_only.resilient_passed, 5);
+    assert_eq!(sse_only.naive_failed, 5);
+
+    let stdio_only = run_stream_probe_suite(20_261_223, ProbeTransportFilter::Stdio, true);
+    assert_eq!(stdio_only.total_probes, 5);
+    assert_eq!(stdio_only.resilient_passed, 5);
+    assert_eq!(stdio_only.naive_failed, 5);
 }
 
 #[test]
@@ -594,5 +605,240 @@ for line in sys.stdin:
             .iter()
             .any(|v| v.get("id") == Some(&json!(7)) && v["result"]["cancel_forwarded"] == true),
         "client cancel must be forwarded upstream: {out_text}"
+    );
+}
+
+#[test]
+fn stdio_pipelined_cancel_for_queued_request_preserves_order_and_suppresses_response() {
+    let py_server = r#"
+import json, sys, time
+events = []
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("method") == "notifications/cancelled":
+        events.append(["cancel", msg.get("params", {}).get("requestId")])
+        continue
+    rid = msg.get("id")
+    events.append(["req", rid])
+    if rid == 5:
+        time.sleep(0.12)
+        print(json.dumps({"jsonrpc": "2.0", "id": 5, "result": {"ok": "five"}}), flush=True)
+    elif rid == 6:
+        time.sleep(0.05)
+        print(json.dumps({"jsonrpc": "2.0", "id": 6, "result": {"ghost": True}}), flush=True)
+    elif rid == 7:
+        print(json.dumps({"jsonrpc": "2.0", "id": 7, "result": {"events": events}}), flush=True)
+"#;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mut client = TcpStream::connect(addr).expect("connect");
+    let (srv_sock, _) = listener.accept().expect("accept");
+
+    let cmd = vec![
+        "python3".to_string(),
+        "-u".to_string(),
+        "-c".to_string(),
+        py_server.to_string(),
+    ];
+    let proxy_thread = thread::spawn(move || {
+        let mut out_buf = Vec::new();
+        let rep = run_stdio_proxy_with_timeout(
+            BufReader::new(srv_sock),
+            &mut out_buf,
+            StdioProxyOptions {
+                upstream_cmd: &cmd,
+                schedule: FaultSchedule::named("clean", vec![], ExpectedResolution::MustRecover),
+                seed: 1,
+                invariants: InvariantConfig::default(),
+                baseline_healthy_calls: 1,
+                cassette_out: None,
+                report_out: None,
+                enforce_invariants: false,
+            },
+            Duration::from_secs(5),
+        )
+        .expect("run pipelined live stdio proxy");
+        (String::from_utf8(out_buf).expect("utf8"), rep)
+    });
+
+    // Pipeline ping 5, ping 6, and cancel 6 together while ping 5 is in flight.
+    writeln!(client, r#"{{"jsonrpc":"2.0","id":5,"method":"ping"}}"#).unwrap();
+    writeln!(client, r#"{{"jsonrpc":"2.0","id":6,"method":"ping"}}"#).unwrap();
+    writeln!(
+        client,
+        r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":6}}}}"#
+    )
+    .unwrap();
+    writeln!(client, r#"{{"jsonrpc":"2.0","id":7,"method":"ping"}}"#).unwrap();
+    client.flush().unwrap();
+    drop(client);
+
+    let (out_text, live_rep) = proxy_thread.join().expect("join proxy");
+    assert_eq!(
+        live_rep.suppressed_ghost_responses, 1,
+        "queued cancelled request 6 must be suppressed: {out_text}"
+    );
+    let parsed_lines: Vec<Value> = out_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid JSON line"))
+        .collect();
+    assert!(
+        parsed_lines
+            .iter()
+            .any(|v| v.get("id") == Some(&json!(5)) && v["result"]["ok"] == "five"),
+        "response 5 must arrive: {out_text}"
+    );
+    assert!(
+        !parsed_lines.iter().any(|v| v.get("id") == Some(&json!(6))),
+        "cancelled queued request 6 response must be suppressed: {out_text}"
+    );
+    let resp7 = parsed_lines
+        .iter()
+        .find(|v| v.get("id") == Some(&json!(7)))
+        .expect("response 7 must arrive");
+    assert_eq!(
+        resp7["result"]["events"],
+        json!([["req", 5], ["req", 6], ["cancel", 6], ["req", 7]]),
+        "cancel 6 must never be reordered ahead of ping 6"
+    );
+}
+
+#[test]
+fn sse_emit_ghost_after_cancel_delivers_ghost_without_counting_as_suppressed() {
+    // 1. Streamable HTTP /mcp with emit_ghost_after_cancel = true
+    let mcp_proxy = SseProxyHandle::start_replay_with_profile(
+        SseProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            cassette: demo_ops_cassette(),
+            schedule: FaultSchedule::named("clean", vec![], ExpectedResolution::MustRecover),
+            seed: 19,
+            invariants: InvariantConfig::default(),
+            baseline_healthy_calls: 1,
+        },
+        StreamChaosProfile {
+            replay_delay_ms: 180,
+            emit_ghost_after_cancel: true,
+            ..StreamChaosProfile::default()
+        },
+    )
+    .expect("start mcp ghost proxy");
+    let mcp_addr = mcp_proxy.addr();
+    let call_body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 91,
+        "method": "tools/call",
+        "params": {"name": "search_orders", "arguments": {"query": "priority"}}
+    }))
+    .unwrap();
+    let cancel_body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "method": METHOD_CANCELLED,
+        "params": {"requestId": 91}
+    }))
+    .unwrap();
+
+    let (sent_tx, sent_rx) = std::sync::mpsc::channel();
+    let req_body = call_body.clone();
+    let th = thread::spawn(move || {
+        let mut s = raw_post(
+            mcp_addr,
+            "/mcp",
+            "application/json",
+            &req_body,
+            &[("Mcp-Session-Id", "ghost-mcp-sess")],
+        );
+        let _ = sent_tx.send(());
+        read_http_response(&mut s).expect("ghost mcp response")
+    });
+    sent_rx.recv_timeout(Duration::from_secs(2)).expect("sent");
+    thread::sleep(Duration::from_millis(35));
+    let mut cs = raw_post(
+        mcp_addr,
+        "/mcp",
+        "application/json",
+        &cancel_body,
+        &[("Mcp-Session-Id", "ghost-mcp-sess")],
+    );
+    let cancel_resp = read_http_response(&mut cs).expect("cancel 202");
+    assert_eq!(cancel_resp.status, 202);
+
+    let ghost_resp = th.join().expect("join mcp req");
+    assert_eq!(ghost_resp.status, 200);
+    let parsed_ghost: Value = serde_json::from_slice(&ghost_resp.body).expect("ghost JSON");
+    assert_eq!(parsed_ghost["id"], json!(91));
+    assert!(
+        parsed_ghost.get("result").is_some(),
+        "emit_ghost_after_cancel must deliver late JSON-RPC result on /mcp: {parsed_ghost}"
+    );
+    let mcp_rep = mcp_proxy.shutdown();
+    assert_eq!(
+        mcp_rep.suppressed_ghost_responses, 0,
+        "delivered ghost response on /mcp must not increment suppressed_ghost_responses"
+    );
+
+    // 2. Classic /sse + /message with emit_ghost_after_cancel = true
+    let sse_proxy = SseProxyHandle::start_replay_with_profile(
+        SseProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            cassette: demo_ops_cassette(),
+            schedule: FaultSchedule::named("clean", vec![], ExpectedResolution::MustRecover),
+            seed: 19,
+            invariants: InvariantConfig::default(),
+            baseline_healthy_calls: 1,
+        },
+        StreamChaosProfile {
+            replay_delay_ms: 180,
+            emit_ghost_after_cancel: true,
+            ..StreamChaosProfile::default()
+        },
+    )
+    .expect("start sse ghost proxy");
+    let sse_addr = sse_proxy.addr();
+    let (session_id, mut sse_reader) = open_sse_session(sse_addr);
+    let msg_path = format!("/message?sessionId={session_id}");
+    let (sent_tx2, sent_rx2) = std::sync::mpsc::channel();
+    let msg_path_req = msg_path.clone();
+    let req_th = thread::spawn(move || {
+        let mut s = raw_post(sse_addr, &msg_path_req, "application/json", &call_body, &[]);
+        let _ = sent_tx2.send(());
+        read_http_response(&mut s).expect("classic /message ack")
+    });
+    sent_rx2
+        .recv_timeout(Duration::from_secs(2))
+        .expect("sent2");
+    thread::sleep(Duration::from_millis(35));
+    let mut cs2 = raw_post(sse_addr, &msg_path, "application/json", &cancel_body, &[]);
+    let cancel_resp2 = read_http_response(&mut cs2).expect("classic cancel 202");
+    assert_eq!(cancel_resp2.status, 202);
+    let ack2 = req_th.join().expect("join classic req");
+    assert_eq!(ack2.status, 202);
+
+    let mut delivered_ghost = None;
+    for _ in 0..10 {
+        let mut line = String::new();
+        let n = sse_reader.read_line(&mut line).expect("read sse ghost");
+        if n == 0 {
+            break;
+        }
+        if let Some(payload) = line.trim().strip_prefix("data: ") {
+            if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                if val.get("id") == Some(&json!(91)) {
+                    delivered_ghost = Some(val);
+                    break;
+                }
+            }
+        }
+    }
+    let delivered = delivered_ghost.expect("emit_ghost_after_cancel must deliver ghost on /sse");
+    assert!(delivered.get("result").is_some());
+    drop(sse_reader);
+    let sse_rep = sse_proxy.shutdown();
+    assert_eq!(
+        sse_rep.suppressed_ghost_responses, 0,
+        "delivered ghost response on /sse must not increment suppressed_ghost_responses"
     );
 }

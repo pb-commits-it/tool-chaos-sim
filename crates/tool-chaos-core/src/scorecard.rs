@@ -42,6 +42,14 @@ pub enum ScorecardError {
     /// Requested runtime summary (`resilient` or `naive`) was absent from `SuiteReport`.
     #[error("runtime `{0}` summary is not present in suite report")]
     MissingRuntime(String),
+    /// A `GatePolicy` threshold was non-finite (`NaN`, `±inf`) or outside its valid domain.
+    #[error("invalid gate policy threshold `{field}`: {reason}")]
+    InvalidGatePolicy {
+        /// Offending policy field name.
+        field: String,
+        /// Validation failure explanation.
+        reason: String,
+    },
 }
 
 /// Static metadata entry in the `TCS001`..=`TCS010` SARIF rule catalog.
@@ -225,6 +233,56 @@ impl Default for GatePolicy {
     }
 }
 
+impl GatePolicy {
+    /// Validates that every floating-point threshold is finite and within its legal domain.
+    ///
+    /// Percentage/score fields must lie in `0.0..=100.0` and `max_p95_retry_amplification` must
+    /// be finite and non-negative (`>= 0.0`).
+    pub fn validate(&self) -> Result<(), ScorecardError> {
+        for (field, val) in [
+            ("min_score", self.min_score),
+            ("min_pass_rate_pct", self.min_pass_rate_pct),
+            ("min_coverage_pct", self.min_coverage_pct),
+            (
+                "max_wasted_token_ratio_pct",
+                self.max_wasted_token_ratio_pct,
+            ),
+        ] {
+            if !val.is_finite() {
+                return Err(ScorecardError::InvalidGatePolicy {
+                    field: field.to_string(),
+                    reason: format!("threshold must be finite (got {val})"),
+                });
+            }
+            if !(0.0..=100.0).contains(&val) {
+                return Err(ScorecardError::InvalidGatePolicy {
+                    field: field.to_string(),
+                    reason: format!("threshold {val} out of valid range 0.0..=100.0"),
+                });
+            }
+        }
+        if !self.max_p95_retry_amplification.is_finite() {
+            return Err(ScorecardError::InvalidGatePolicy {
+                field: "max_p95_retry_amplification".to_string(),
+                reason: format!(
+                    "threshold must be finite (got {})",
+                    self.max_p95_retry_amplification
+                ),
+            });
+        }
+        if self.max_p95_retry_amplification < 0.0 {
+            return Err(ScorecardError::InvalidGatePolicy {
+                field: "max_p95_retry_amplification".to_string(),
+                reason: format!(
+                    "threshold {} must be non-negative",
+                    self.max_p95_retry_amplification
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Single failed quality-gate assertion recorded by [`evaluate_gate`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GateFailure {
@@ -345,24 +403,32 @@ pub fn evaluate_gate(scorecard: &ResilienceScorecard, policy: &GatePolicy) -> Ga
     let mut failures = Vec::new();
     let t = &scorecard.totals;
 
-    if !scorecard.overall_score.is_finite() || scorecard.overall_score < policy.min_score {
+    if !scorecard.overall_score.is_finite()
+        || !policy.min_score.is_finite()
+        || !(0.0..=100.0).contains(&policy.min_score)
+        || scorecard.overall_score < policy.min_score
+    {
         failures.push(GateFailure {
             metric: "overall_score".to_string(),
             observed: scorecard.overall_score,
             threshold: policy.min_score,
             message: format!(
-                "overall_score {:.2} < min_score {:.2}",
+                "overall_score {:.2} failed min_score {:.2}",
                 scorecard.overall_score, policy.min_score
             ),
         });
     }
-    if !t.pass_rate_pct.is_finite() || t.pass_rate_pct < policy.min_pass_rate_pct {
+    if !t.pass_rate_pct.is_finite()
+        || !policy.min_pass_rate_pct.is_finite()
+        || !(0.0..=100.0).contains(&policy.min_pass_rate_pct)
+        || t.pass_rate_pct < policy.min_pass_rate_pct
+    {
         failures.push(GateFailure {
             metric: "pass_rate_pct".to_string(),
             observed: t.pass_rate_pct,
             threshold: policy.min_pass_rate_pct,
             message: format!(
-                "pass_rate_pct {:.2}% < min_pass_rate_pct {:.2}%",
+                "pass_rate_pct {:.2}% failed min_pass_rate_pct {:.2}%",
                 t.pass_rate_pct, policy.min_pass_rate_pct
             ),
         });
@@ -390,6 +456,8 @@ pub fn evaluate_gate(scorecard: &ResilienceScorecard, policy: &GatePolicy) -> Ga
         });
     }
     if !t.p95_retry_amplification.is_finite()
+        || !policy.max_p95_retry_amplification.is_finite()
+        || policy.max_p95_retry_amplification < 0.0
         || t.p95_retry_amplification > policy.max_p95_retry_amplification
     {
         failures.push(GateFailure {
@@ -397,23 +465,29 @@ pub fn evaluate_gate(scorecard: &ResilienceScorecard, policy: &GatePolicy) -> Ga
             observed: t.p95_retry_amplification,
             threshold: policy.max_p95_retry_amplification,
             message: format!(
-                "p95_retry_amplification {:.2}x > max_p95_retry_amplification {:.2}x",
+                "p95_retry_amplification {:.2}x failed max_p95_retry_amplification {:.2}x",
                 t.p95_retry_amplification, policy.max_p95_retry_amplification
             ),
         });
     }
-    if !t.coverage_pct.is_finite() || t.coverage_pct < policy.min_coverage_pct {
+    if !t.coverage_pct.is_finite()
+        || !policy.min_coverage_pct.is_finite()
+        || !(0.0..=100.0).contains(&policy.min_coverage_pct)
+        || t.coverage_pct < policy.min_coverage_pct
+    {
         failures.push(GateFailure {
             metric: "coverage_pct".to_string(),
             observed: t.coverage_pct,
             threshold: policy.min_coverage_pct,
             message: format!(
-                "coverage_pct {:.2}% < min_coverage_pct {:.2}%",
+                "coverage_pct {:.2}% failed min_coverage_pct {:.2}%",
                 t.coverage_pct, policy.min_coverage_pct
             ),
         });
     }
     if !t.wasted_token_ratio_pct.is_finite()
+        || !policy.max_wasted_token_ratio_pct.is_finite()
+        || !(0.0..=100.0).contains(&policy.max_wasted_token_ratio_pct)
         || t.wasted_token_ratio_pct > policy.max_wasted_token_ratio_pct
     {
         failures.push(GateFailure {
@@ -421,7 +495,7 @@ pub fn evaluate_gate(scorecard: &ResilienceScorecard, policy: &GatePolicy) -> Ga
             observed: t.wasted_token_ratio_pct,
             threshold: policy.max_wasted_token_ratio_pct,
             message: format!(
-                "wasted_token_ratio_pct {:.2}% > max_wasted_token_ratio_pct {:.2}%",
+                "wasted_token_ratio_pct {:.2}% failed max_wasted_token_ratio_pct {:.2}%",
                 t.wasted_token_ratio_pct, policy.max_wasted_token_ratio_pct
             ),
         });
@@ -441,6 +515,7 @@ pub fn build_scorecard(
     runtime_target: &str,
     policy: &GatePolicy,
 ) -> Result<ResilienceScorecard, ScorecardError> {
+    policy.validate()?;
     let (canonical_rt, summary) = select_runtime_summary(report, runtime_target)?;
 
     let idempotency_key_conflicts = u32::try_from(

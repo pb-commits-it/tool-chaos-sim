@@ -119,6 +119,13 @@ impl InFlightCancelTracker {
         self.in_flight_requests.len()
     }
 
+    /// Returns `true` iff `(scope, id)` is currently tracked as in flight.
+    #[must_use]
+    pub fn is_in_flight(&self, scope: &ClientScope, id: &JsonRpcId) -> bool {
+        self.in_flight_requests
+            .contains_key(&(scope.clone(), id.clone()))
+    }
+
     /// Returns the number of currently tracked cancelled in-flight requests.
     #[must_use]
     pub fn cancelled_len(&self) -> usize {
