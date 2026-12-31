@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use std::io::{BufReader, Cursor};
 use std::path::Path;
 use tool_chaos_core::cassette::Cassette;
+use tool_chaos_core::dag::{run_dag_suite_checked, DagConfig, DagSession, DagSpec};
 use tool_chaos_core::fault::{FaultSchedule, FaultState};
 use tool_chaos_core::invariants::InvariantConfig;
 use tool_chaos_core::metrics::SuiteRuntimeMode;
@@ -376,15 +377,128 @@ fn run_stdio_record_cmd(
     Ok((out_lines, cas_json))
 }
 
+#[pyfunction]
+#[pyo3(signature = (scenarios=100, seed=20_261_223, runtime="compare", omit_timing=false))]
+fn run_dag_suite_json(
+    py: Python<'_>,
+    scenarios: usize,
+    seed: u64,
+    runtime: &str,
+    omit_timing: bool,
+) -> PyResult<String> {
+    let runtime_mode = parse_runtime_mode(runtime)?;
+    let report = py
+        .detach(|| run_dag_suite_checked(scenarios, seed, runtime_mode, omit_timing))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    serde_json::to_string(&report).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+fn validate_dag_spec_json(spec_json: &str) -> PyResult<String> {
+    let spec: DagSpec =
+        serde_json::from_str(spec_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let validated = spec
+        .validate()
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    serde_json::to_string(&validated).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyclass(name = "DagSession")]
+struct PyDagSession {
+    inner: DagSession,
+}
+
+#[pymethods]
+impl PyDagSession {
+    #[new]
+    #[pyo3(signature = (cassette_json, dag_spec_json, schedule_json, seed=42, max_session_steps=128))]
+    fn new(
+        cassette_json: &str,
+        dag_spec_json: &str,
+        schedule_json: &str,
+        seed: u64,
+        max_session_steps: u32,
+    ) -> PyResult<Self> {
+        let cassette: Cassette = serde_json::from_str(cassette_json)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        cassette
+            .verify_schema_fingerprint()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let spec: DagSpec = serde_json::from_str(dag_spec_json)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let validated = spec
+            .validate()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let schedule: FaultSchedule = serde_json::from_str(schedule_json)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let cfg = DagConfig {
+            max_session_steps,
+            ..DagConfig::default()
+        };
+        Ok(Self {
+            inner: DagSession::new(cassette, validated, schedule, seed, cfg),
+        })
+    }
+
+    #[pyo3(signature = (node_id, args_json=None, now_ms=0))]
+    fn execute_node_json(
+        &mut self,
+        node_id: &str,
+        args_json: Option<&str>,
+        now_ms: u64,
+    ) -> PyResult<String> {
+        let args_val = match args_json {
+            Some(raw) => Some(
+                serde_json::from_str::<Value>(raw)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?,
+            ),
+            None => None,
+        };
+        let step = self
+            .inner
+            .execute_node(node_id, args_val.as_ref(), now_ms)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        serde_json::to_string(&step).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    #[pyo3(signature = (node_id, now_ms=0))]
+    fn execute_compensation_json(&mut self, node_id: &str, now_ms: u64) -> PyResult<String> {
+        let step = self
+            .inner
+            .execute_compensation(node_id, now_ms)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        serde_json::to_string(&step).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    fn barrier_status_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner.barrier_statuses())
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    #[pyo3(signature = (scenario_id="dag-py", family="custom", runtime_name="python"))]
+    fn report_json(
+        &mut self,
+        scenario_id: &str,
+        family: &str,
+        runtime_name: &str,
+    ) -> PyResult<String> {
+        let rep = self.inner.finalize(scenario_id, family, runtime_name);
+        serde_json::to_string(&rep).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_suite_json, m)?)?;
+    m.add_function(wrap_pyfunction!(run_dag_suite_json, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_dag_spec_json, m)?)?;
     m.add_function(wrap_pyfunction!(demo_ops_cassette_json, m)?)?;
     m.add_function(wrap_pyfunction!(load_and_verify_cassette_json, m)?)?;
     m.add_function(wrap_pyfunction!(generate_scenarios_json, m)?)?;
     m.add_function(wrap_pyfunction!(run_stdio_replay_batch, m)?)?;
     m.add_function(wrap_pyfunction!(run_stdio_record_cmd, m)?)?;
     m.add_class::<PyChaosSession>()?;
+    m.add_class::<PyDagSession>()?;
     m.add_class::<PySseReplayProxy>()?;
     Ok(())
 }

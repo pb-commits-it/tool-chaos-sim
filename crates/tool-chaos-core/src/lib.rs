@@ -4,6 +4,7 @@
 #![deny(missing_docs)]
 
 pub mod cassette;
+pub mod dag;
 pub mod fault;
 pub mod invariants;
 pub mod metrics;

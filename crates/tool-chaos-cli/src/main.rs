@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 use tool_chaos_core::cassette::Cassette;
+use tool_chaos_core::dag::{run_custom_dag_spec, run_dag_suite_checked, DagSpec};
 use tool_chaos_core::fault::{ExpectedResolution, FaultSchedule};
 use tool_chaos_core::invariants::InvariantConfig;
 use tool_chaos_core::metrics::SuiteRuntimeMode;
@@ -107,6 +108,30 @@ enum Commands {
     Proxy {
         #[command(subcommand)]
         transport: ProxyTransport,
+    },
+    /// Run deterministic multi-tool DAG and concurrent fan-out chaos scenarios with causal barriers.
+    Dag {
+        /// Number of seeded DAG scenarios to run per runtime (1..=10000).
+        #[arg(long, default_value_t = 100)]
+        scenarios: usize,
+        /// Deterministic 64-bit PRNG seed.
+        #[arg(long, default_value_t = 20_261_223)]
+        seed: u64,
+        /// Runtime(s) to evaluate.
+        #[arg(long, value_enum, default_value_t = RuntimeArg::Compare)]
+        runtime: RuntimeArg,
+        /// Optional path to a custom DagSpec JSON file (bounded <= 4 MiB).
+        #[arg(long)]
+        spec: Option<PathBuf>,
+        /// Optional path to write the full DAG suite JSON report.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Omit wall-clock timing fields for byte-identical deterministic JSON output.
+        #[arg(long)]
+        omit_timing: bool,
+        /// Exit with code 2 if the resilient DAG runtime fails any scenario.
+        #[arg(long)]
+        strict: bool,
     },
 }
 
@@ -664,5 +689,89 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 Ok(ExitCode::SUCCESS)
             }
         },
+        Commands::Dag {
+            scenarios,
+            seed,
+            runtime,
+            spec,
+            output,
+            omit_timing,
+            strict,
+        } => {
+            let report = if let Some(ref spec_path) = spec {
+                let loaded = DagSpec::load_from_path(spec_path)
+                    .map_err(|e| format!("failed to load DAG spec {}: {e}", spec_path.display()))?;
+                run_custom_dag_spec(&loaded, seed, runtime.into(), omit_timing)
+                    .map_err(|e| format!("failed to run DAG spec: {e}"))?
+            } else {
+                run_dag_suite_checked(scenarios, seed, runtime.into(), omit_timing)
+                    .map_err(|e| e.to_string())?
+            };
+
+            if let Some(ref path) = output {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to create output dir: {e}"))?;
+                    }
+                }
+                let json = serde_json::to_string_pretty(&report)
+                    .map_err(|e| format!("serialize DAG report: {e}"))?;
+                std::fs::write(path, json).map_err(|e| format!("write {}: {e}", path.display()))?;
+            }
+
+            println!(
+                "tool-chaos-sim dag | scenarios={} seed={} sha256={}{}",
+                report.scenario_count,
+                report.seed,
+                &report.deterministic_sha256[..16],
+                report
+                    .elapsed_ms
+                    .map_or_else(String::new, |ms| format!(" elapsed={ms}ms"))
+            );
+            if let Some(ref r) = report.resilient {
+                println!(
+                    "  resilient_dag: {}/{} passed ({:.2}%) | barrier_viol={} orphans={} bucket_viol={} backoff_dedup={}",
+                    r.passed_scenarios,
+                    r.total_scenarios,
+                    r.pass_rate_pct,
+                    r.barrier_violations,
+                    r.orphan_side_effects,
+                    r.shared_bucket_violations,
+                    r.deduped_backoff_violations
+                );
+            }
+            if let Some(ref n) = report.naive {
+                println!(
+                    "  naive_dag:     {}/{} passed ({:.2}%) | barrier_viol={} orphans={} bucket_viol={} backoff_dedup={}",
+                    n.passed_scenarios,
+                    n.total_scenarios,
+                    n.pass_rate_pct,
+                    n.barrier_violations,
+                    n.orphan_side_effects,
+                    n.shared_bucket_violations,
+                    n.deduped_backoff_violations
+                );
+            }
+
+            if strict {
+                let resilient_failed = report
+                    .resilient
+                    .as_ref()
+                    .is_some_and(|r| r.failed_scenarios > 0);
+                let naive_only_failed = report.resilient.is_none()
+                    && report
+                        .naive
+                        .as_ref()
+                        .is_some_and(|n| n.failed_scenarios > 0);
+                if resilient_failed || naive_only_failed {
+                    eprintln!(
+                        "dag strict check failed (resilient_failed={resilient_failed}, naive_only_failed={naive_only_failed})"
+                    );
+                    return Ok(ExitCode::from(2));
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }

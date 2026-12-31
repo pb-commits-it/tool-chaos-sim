@@ -1,0 +1,133 @@
+{
+  "name": "order_fulfillment_fanout_barrier",
+  "expected_resolution": "must_recover",
+  "nodes": [
+    {
+      "id": "lookup_orders",
+      "tool": "search_orders",
+      "args": {
+        "query": "priority-fulfillment"
+      },
+      "depends_on": [],
+      "max_retries": 4
+    },
+    {
+      "id": "fetch_order",
+      "tool": "get_order",
+      "args": {
+        "order_id": "ord-100"
+      },
+      "depends_on": [],
+      "max_retries": 4
+    },
+    {
+      "id": "scan_warehouse",
+      "tool": "list_items",
+      "args": {
+        "warehouse": "demo-east"
+      },
+      "depends_on": [],
+      "max_retries": 3
+    },
+    {
+      "id": "approve_order",
+      "tool": "update_order",
+      "args": {
+        "order_id": "ord-100",
+        "status": "approved",
+        "etag": "v1"
+      },
+      "depends_on": [
+        "lookup_orders",
+        "fetch_order"
+      ],
+      "idempotency_key": "dag-approve-ord-100",
+      "compensating_tool": {
+        "tool": "update_order",
+        "args": {
+          "order_id": "ord-100",
+          "status": "cancelled",
+          "etag": "v2"
+        }
+      },
+      "max_retries": 4
+    },
+    {
+      "id": "bill_invoice",
+      "tool": "create_invoice",
+      "args": {
+        "account_id": "acct-demo-1",
+        "amount_cents": 4200
+      },
+      "depends_on": [
+        "lookup_orders",
+        "fetch_order"
+      ],
+      "idempotency_key": "inv-100",
+      "compensating_tool": {
+        "tool": "sync_ledger",
+        "args": {
+          "batch_id": "void-inv-100"
+        }
+      },
+      "max_retries": 4
+    },
+    {
+      "id": "ledger_finalize",
+      "tool": "sync_ledger",
+      "args": {
+        "batch_id": "batch-fulfillment-100"
+      },
+      "depends_on": [
+        "approve_order",
+        "bill_invoice"
+      ],
+      "max_retries": 3
+    }
+  ],
+  "barriers": [
+    {
+      "id": "reads_quorum",
+      "wait_for": [
+        "lookup_orders",
+        "fetch_order",
+        "scan_warehouse"
+      ],
+      "release_nodes": [
+        "approve_order",
+        "bill_invoice"
+      ],
+      "release_tools": [],
+      "mode": {
+        "kind": "quorum",
+        "required": 2
+      }
+    },
+    {
+      "id": "mutations_fail_fast",
+      "wait_for": [
+        "approve_order",
+        "bill_invoice"
+      ],
+      "release_nodes": [
+        "ledger_finalize"
+      ],
+      "release_tools": [],
+      "mode": {
+        "kind": "fail_fast_cancel"
+      }
+    }
+  ],
+  "cross_tool_faults": [
+    {
+      "kind": "shared_rate_limit_bucket",
+      "bucket_id": "orders_read_bucket",
+      "tools": [
+        "search_orders",
+        "get_order"
+      ],
+      "burst_count": 1,
+      "retry_after_ms": 250
+    }
+  ]
+}

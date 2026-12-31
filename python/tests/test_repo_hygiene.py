@@ -32,6 +32,8 @@ def _iter_repo_text_files(*, include_self: bool = False) -> Iterator[Path]:
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         base = Path(dirpath)
         for fname in sorted(filenames):
+            if fname == ".git":
+                continue
             path = base / fname
             if path.suffix.lower() in BINARY_EXTS or path.name in LOCKFILES:
                 continue

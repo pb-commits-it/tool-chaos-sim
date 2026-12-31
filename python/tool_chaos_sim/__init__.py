@@ -13,6 +13,7 @@ from tool_chaos_sim.proxy import SseChaosProxy, StdioChaosProxy, post_mcp_json
 __all__ = [
     "ChaosInvariantError",
     "ChaosSession",
+    "DagSession",
     "SseChaosProxy",
     "StdioChaosProxy",
     "assert_chaos_invariants",
@@ -21,7 +22,9 @@ __all__ = [
     "generate_scenarios",
     "load_cassette",
     "post_mcp_json",
+    "run_dag_suite",
     "run_suite",
+    "validate_dag_spec",
 ]
 
 
@@ -201,3 +204,65 @@ def evaluate_python_runtime(
         )
         reports.append(rep)
     return reports
+
+
+def run_dag_suite(
+    scenarios: int = 100,
+    seed: int = 20_261_223,
+    runtime: str = "compare",
+    omit_timing: bool = False,
+) -> dict[str, Any]:
+    """Run the deterministic multi-tool DAG and fan-out chaos suite."""
+    return json.loads(_native.run_dag_suite_json(scenarios, seed, runtime, omit_timing))
+
+
+def validate_dag_spec(spec: dict[str, Any]) -> dict[str, Any]:
+    """Validate a DAG specification for resource caps, dependencies, and barrier deadlocks."""
+    return json.loads(_native.validate_dag_spec_json(json.dumps(spec)))
+
+
+class DagSession:
+    """In-process deterministic multi-tool DAG session backed by `tool-chaos-core`."""
+
+    def __init__(
+        self,
+        cassette: dict[str, Any],
+        dag_spec: dict[str, Any],
+        schedule: dict[str, Any],
+        seed: int = 42,
+        max_session_steps: int = 128,
+    ) -> None:
+        self._inner = _native.DagSession(
+            json.dumps(cassette),
+            json.dumps(dag_spec),
+            json.dumps(schedule),
+            seed,
+            max_session_steps,
+        )
+
+    def execute_node(
+        self,
+        node_id: str,
+        arguments: dict[str, Any] | None = None,
+        now_ms: int = 0,
+    ) -> dict[str, Any]:
+        """Execute one DAG node attempt at deterministic timestamp `now_ms`."""
+        args_json = json.dumps(arguments) if arguments is not None else None
+        return json.loads(self._inner.execute_node_json(node_id, args_json, now_ms))
+
+    def execute_compensation(self, node_id: str, now_ms: int = 0) -> dict[str, Any]:
+        """Execute the compensating action registered for `node_id`."""
+        return json.loads(self._inner.execute_compensation_json(node_id, now_ms))
+
+    def barrier_status(self) -> dict[str, str]:
+        """Return the current status map for every causal barrier."""
+        return json.loads(self._inner.barrier_status_json())
+
+    def report(
+        self,
+        scenario_id: str = "dag-py",
+        family: str = "custom",
+        runtime_name: str = "python",
+    ) -> dict[str, Any]:
+        """Finalize and return the structured `DagReport` dictionary."""
+        return json.loads(self._inner.report_json(scenario_id, family, runtime_name))
