@@ -29,6 +29,7 @@ __all__ = [
     "generate_scenarios",
     "load_cassette",
     "post_mcp_json",
+    "run_adversarial_fuzz",
     "run_dag_suite",
     "run_stream_probes",
     "run_suite",
@@ -372,3 +373,13 @@ def assert_resilience_gate(
     if not card.get("gate", {}).get("passed", False):
         raise ResilienceGateError(card)
     return card
+
+
+def run_adversarial_fuzz(
+    cases: int = 300,
+    seed: int = 20_261_223,
+    category: str = "all",
+    omit_timing: bool = False,
+) -> dict[str, Any]:
+    """Run the deterministic seeded adversarial fuzz corpus and return parsed metrics JSON."""
+    return json.loads(_native.run_adversarial_fuzz_json(cases, seed, category, omit_timing))

@@ -2,7 +2,7 @@
 //! idempotency side-effect ledger (with `409 Conflict` key-reuse detection), `Retry-After`
 //! compliance, cursor-livelock detection, stale-ETag thrash detection, and circuit-breaker checks.
 
-use crate::cassette::strip_volatile_fault_fields;
+use crate::cassette::{is_idempotency_key_name, strip_volatile_fault_fields};
 use crate::fault::{extract_resource_id, ExpectedResolution};
 use crate::protocol::{canonical_json_string, sha256_hex};
 use serde::{Deserialize, Serialize};
@@ -122,6 +122,56 @@ pub enum ViolationKind {
     },
 }
 
+/// Result of extracting top-level idempotency keys from tool call arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdempotencyKeyExtraction {
+    /// No top-level matching key carried a non-empty string value.
+    None,
+    /// Exactly one distinct non-empty string value was found across all matching top-level keys.
+    Single(String),
+    /// Multiple matching top-level keys carried distinct non-empty string values (triggers 409).
+    AmbiguousConflict {
+        /// Sorted matching top-level key names that disagreed.
+        keys: Vec<String>,
+    },
+}
+
+/// Extracts top-level idempotency keys using [`is_idempotency_key_name`].
+///
+/// Non-string values and empty strings are treated as no key. If two or more matching top-level
+/// keys carry distinct non-empty string values, returns
+/// [`IdempotencyKeyExtraction::AmbiguousConflict`] so callers reject with HTTP 409 without
+/// relying on map iteration order.
+#[must_use]
+pub fn extract_idempotency_key(args: &Value) -> IdempotencyKeyExtraction {
+    let Some(obj) = args.as_object() else {
+        return IdempotencyKeyExtraction::None;
+    };
+    let mut matching_keys = Vec::new();
+    let mut distinct_values = BTreeSet::new();
+    for (k, v) in obj {
+        if !is_idempotency_key_name(k) {
+            continue;
+        }
+        if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+            matching_keys.push(k.clone());
+            distinct_values.insert(s.to_string());
+        }
+    }
+    match distinct_values.len() {
+        0 => IdempotencyKeyExtraction::None,
+        1 => {
+            IdempotencyKeyExtraction::Single(distinct_values.into_iter().next().unwrap_or_default())
+        }
+        _ => {
+            matching_keys.sort();
+            IdempotencyKeyExtraction::AmbiguousConflict {
+                keys: matching_keys,
+            }
+        }
+    }
+}
+
 /// Outcome of pre-execution idempotency ledger check on a mutating tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdempotencyCheck {
@@ -237,27 +287,36 @@ impl InvariantTracker {
         if !is_mutating {
             return IdempotencyCheck::Fresh;
         }
-        let Some(idem_key) = args
-            .get("idempotency_key")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            return IdempotencyCheck::Fresh;
+        let idem_key = match extract_idempotency_key(args) {
+            IdempotencyKeyExtraction::None => return IdempotencyCheck::Fresh,
+            IdempotencyKeyExtraction::Single(key) => key,
+            IdempotencyKeyExtraction::AmbiguousConflict { keys } => {
+                let label = format!("ambiguous:{}", keys.join(","));
+                if self.config.enforce_idempotency {
+                    self.violations.push(ViolationKind::IdempotencyKeyConflict {
+                        tool: tool_name.to_string(),
+                        idempotency_key: label.clone(),
+                    });
+                }
+                return IdempotencyCheck::Conflict409 {
+                    idempotency_key: label,
+                };
+            }
         };
 
         let biz_hash = canonical_business_args_hash(tool_name, args);
-        if let Some(existing) = self.idempotency_ledger.get(idem_key) {
+        if let Some(existing) = self.idempotency_ledger.get(&idem_key) {
             if existing.tool == tool_name && existing.business_args_hash == biz_hash {
                 return IdempotencyCheck::DeduplicatedReplay(existing.cached_result.clone());
             }
             if self.config.enforce_idempotency {
                 self.violations.push(ViolationKind::IdempotencyKeyConflict {
                     tool: tool_name.to_string(),
-                    idempotency_key: idem_key.to_string(),
+                    idempotency_key: idem_key.clone(),
                 });
             }
             return IdempotencyCheck::Conflict409 {
-                idempotency_key: idem_key.to_string(),
+                idempotency_key: idem_key,
             };
         }
         IdempotencyCheck::Fresh
@@ -284,14 +343,10 @@ impl InvariantTracker {
             *e
         };
 
-        if let Some(idem_key) = args
-            .get("idempotency_key")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+        if let IdempotencyKeyExtraction::Single(idem_key) = extract_idempotency_key(args) {
             let biz_hash = canonical_business_args_hash(tool_name, args);
             self.idempotency_ledger
-                .entry(idem_key.to_string())
+                .entry(idem_key)
                 .or_insert_with(|| IdempotencyRecord {
                     tool: tool_name.to_string(),
                     business_args_hash: biz_hash,

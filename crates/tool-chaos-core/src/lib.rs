@@ -6,6 +6,7 @@
 pub mod cassette;
 pub mod dag;
 pub mod fault;
+pub mod fuzz;
 pub mod invariants;
 pub mod metrics;
 pub mod protocol;

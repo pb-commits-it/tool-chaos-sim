@@ -430,3 +430,55 @@ fn cli_scorecard_gate_sarif_and_junit_e2e() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_fuzz_300_cases_is_deterministic_and_strict() {
+    let bin = env!("CARGO_BIN_EXE_tool-chaos-sim");
+    let tmp = std::env::temp_dir().join(format!("tool-chaos-cli-fuzz-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    let run1 = tmp.join("fuzz1.json");
+    let run2 = tmp.join("fuzz2.json");
+
+    for out_path in [&run1, &run2] {
+        let out = Command::new(bin)
+            .args([
+                "fuzz",
+                "--cases",
+                "300",
+                "--seed",
+                "20261223",
+                "--category",
+                "all",
+                "--omit-timing",
+                "--strict",
+                "--output",
+            ])
+            .arg(out_path)
+            .output()
+            .expect("run fuzz");
+        assert!(
+            out.status.success(),
+            "fuzz failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let b1 = std::fs::read(&run1).expect("read fuzz1");
+    let b2 = std::fs::read(&run2).expect("read fuzz2");
+    assert_eq!(b1, b2, "fuzz --omit-timing JSON must be byte-identical");
+
+    let parsed: Value = serde_json::from_slice(&b1).expect("parse fuzz json");
+    assert_eq!(parsed["cases_executed"], 300);
+    assert_eq!(parsed["passed_cases"], 300);
+    assert_eq!(parsed["failed_cases"], 0);
+
+    let bad = Command::new(bin)
+        .args(["fuzz", "--cases", "0"])
+        .output()
+        .expect("run fuzz 0");
+    assert!(!bad.status.success());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

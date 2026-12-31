@@ -14,6 +14,33 @@ pub const CASSETTE_SCHEMA_VERSION: &str = "1.0";
 /// Redaction placeholder written into recorded cassettes.
 pub const REDACTED_VALUE: &str = "[REDACTED]";
 
+/// Maximum recursive JSON nesting depth permitted during schema validation and secret redaction.
+///
+/// Past this depth, schema validation fails with an error and secret redaction fails closed by
+/// replacing the entire remaining subtree with [`REDACTED_VALUE`] so over-deep credentials can
+/// never pass unredacted into recorded cassettes.
+pub const MAX_JSON_RECURSION_DEPTH: usize = 64;
+
+/// Returns `true` iff `key` is a recognized top-level idempotency-key field name
+/// (`idempotency_key` or `idempotencyKey`, matched ASCII case-insensitively).
+///
+/// Shared by both [`strip_volatile_fault_fields`] and
+/// [`crate::invariants::extract_idempotency_key`] to guarantee exact structural parity.
+#[must_use]
+pub fn is_idempotency_key_name(key: &str) -> bool {
+    key.eq_ignore_ascii_case("idempotency_key") || key.eq_ignore_ascii_case("idempotencykey")
+}
+
+/// Non-idempotency volatile fault-control fields stripped from replay lookup digests.
+const NON_IDEMPOTENCY_VOLATILE_KEYS: &[&str] = &[
+    "etag",
+    "if_match",
+    "ifmatch",
+    "cursor",
+    "page_token",
+    "pagetoken",
+];
+
 /// Volatile fault-control fields stripped from replay lookup digests (matched case-insensitively)
 /// so retries with refreshed ETags, shifted cursors, or idempotency keys resolve to their base tool call.
 pub const VOLATILE_FAULT_KEYS: &[&str] = &[
@@ -374,7 +401,11 @@ impl Cassette {
         let tool = self
             .tool(tool_name)
             .ok_or_else(|| CassetteError::UnknownTool(tool_name.to_string()))?;
-        validate_value_against_schema(&tool.input_schema, args, "$").map_err(|reason| {
+        check_json_max_depth(args, "$", 0).map_err(|reason| CassetteError::SchemaValidation {
+            tool: tool_name.to_string(),
+            reason,
+        })?;
+        validate_value_against_schema_depth(&tool.input_schema, args, "$", 0).map_err(|reason| {
             CassetteError::SchemaValidation {
                 tool: tool_name.to_string(),
                 reason,
@@ -510,15 +541,19 @@ impl CassetteRecorder {
 }
 
 /// Strips volatile fault-control fields (`etag`, `if_match`, `cursor`, `page_token`,
-/// `idempotency_key`) from a top-level argument object for deterministic lookup/idempotency hashing.
+/// `idempotency_key`, `idempotencyKey`) from a top-level argument object for deterministic
+/// lookup/idempotency hashing.
 #[must_use]
 pub fn strip_volatile_fault_fields(params: &Value) -> Value {
     match params {
         Value::Object(map) => {
             let mut out = Map::new();
             for (k, v) in map {
+                if is_idempotency_key_name(k) {
+                    continue;
+                }
                 let lower = k.to_ascii_lowercase();
-                if VOLATILE_FAULT_KEYS.contains(&lower.as_str()) {
+                if NON_IDEMPOTENCY_VOLATILE_KEYS.contains(&lower.as_str()) {
                     continue;
                 }
                 out.insert(k.clone(), v.clone());
@@ -547,8 +582,18 @@ pub fn compute_lookup_digest(method: &str, tool_name: Option<&str>, params: &Val
 /// Recursively redacts secret string values (and embedded credentials inside strings)
 /// while preserving JSON structure, non-string data (e.g. token counts), and allowlisted
 /// protocol fields (`page_token`, `cursor`, `nextCursor`, `etag`, `idempotency_key`).
+///
+/// Fails closed past [`MAX_JSON_RECURSION_DEPTH`] by replacing the entire remaining subtree
+/// with [`REDACTED_VALUE`].
 #[must_use]
 pub fn redact_json_secrets(value: &Value) -> Value {
+    redact_json_secrets_depth(value, 0)
+}
+
+fn redact_json_secrets_depth(value: &Value, depth: usize) -> Value {
+    if depth > MAX_JSON_RECURSION_DEPTH {
+        return Value::String(REDACTED_VALUE.to_string());
+    }
     match value {
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
@@ -559,17 +604,23 @@ pub fn redact_json_secrets(value: &Value) -> Value {
                             out.insert(k.clone(), Value::String(REDACTED_VALUE.to_string()));
                         }
                         other => {
-                            // Never destroy non-string structures (numbers, bools, sub-objects).
-                            out.insert(k.clone(), redact_json_secrets(other));
+                            // Never destroy non-string structures (numbers, bools, sub-objects)
+                            // while within MAX_JSON_RECURSION_DEPTH; fail closed past depth cap.
+                            out.insert(k.clone(), redact_json_secrets_depth(other, depth + 1));
                         }
                     }
                 } else {
-                    out.insert(k.clone(), redact_json_secrets(v));
+                    out.insert(k.clone(), redact_json_secrets_depth(v, depth + 1));
                 }
             }
             Value::Object(out)
         }
-        Value::Array(items) => Value::Array(items.iter().map(redact_json_secrets).collect()),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_json_secrets_depth(item, depth + 1))
+                .collect(),
+        ),
         Value::String(s) => Value::String(redact_string_secrets(s)),
         other => other.clone(),
     }
@@ -577,27 +628,42 @@ pub fn redact_json_secrets(value: &Value) -> Value {
 
 /// Redacts only credential-shaped literal strings inside JSON Schema `default`/`example`/`examples`
 /// and `description` values without ever mutating schema `properties`, `type`, or structure.
+///
+/// Fails closed past [`MAX_JSON_RECURSION_DEPTH`] by replacing the entire remaining subtree
+/// with [`REDACTED_VALUE`].
 #[must_use]
 pub fn redact_schema_values(schema: &Value) -> Value {
+    redact_schema_values_depth(schema, 0)
+}
+
+fn redact_schema_values_depth(schema: &Value, depth: usize) -> Value {
+    if depth > MAX_JSON_RECURSION_DEPTH {
+        return Value::String(REDACTED_VALUE.to_string());
+    }
     match schema {
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
                 if matches!(k.as_str(), "default" | "example" | "examples") {
-                    out.insert(k.clone(), redact_json_secrets(v));
+                    out.insert(k.clone(), redact_json_secrets_depth(v, depth + 1));
                 } else if k == "description" {
                     if let Value::String(s) = v {
                         out.insert(k.clone(), Value::String(redact_string_secrets(s)));
                     } else {
-                        out.insert(k.clone(), v.clone());
+                        out.insert(k.clone(), redact_schema_values_depth(v, depth + 1));
                     }
                 } else {
-                    out.insert(k.clone(), redact_schema_values(v));
+                    out.insert(k.clone(), redact_schema_values_depth(v, depth + 1));
                 }
             }
             Value::Object(out)
         }
-        Value::Array(items) => Value::Array(items.iter().map(redact_schema_values).collect()),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_schema_values_depth(item, depth + 1))
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -790,7 +856,39 @@ fn is_secret_key(key: &str) -> bool {
             .any(|suf| norm.ends_with(suf))
 }
 
-fn validate_value_against_schema(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+fn check_json_max_depth(value: &Value, path: &str, depth: usize) -> Result<(), String> {
+    if depth > MAX_JSON_RECURSION_DEPTH {
+        return Err(format!(
+            "{path}: JSON nesting depth exceeds maximum {MAX_JSON_RECURSION_DEPTH}"
+        ));
+    }
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                check_json_max_depth(v, &format!("{path}.{k}"), depth + 1)?;
+            }
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                check_json_max_depth(item, &format!("{path}[{idx}]"), depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_value_against_schema_depth(
+    schema: &Value,
+    value: &Value,
+    path: &str,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_JSON_RECURSION_DEPTH {
+        return Err(format!(
+            "{path}: JSON nesting depth exceeds maximum {MAX_JSON_RECURSION_DEPTH}"
+        ));
+    }
     let Some(schema_obj) = schema.as_object() else {
         return Ok(());
     };
@@ -849,7 +947,12 @@ fn validate_value_against_schema(schema: &Value, value: &Value, path: &str) -> R
 
         for (k, v) in obj {
             if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
-                validate_value_against_schema(prop_schema, v, &format!("{path}.{k}"))?;
+                validate_value_against_schema_depth(
+                    prop_schema,
+                    v,
+                    &format!("{path}.{k}"),
+                    depth + 1,
+                )?;
             } else if !allow_additional {
                 return Err(format!("{path}: unexpected additional property `{k}`"));
             }
@@ -859,7 +962,12 @@ fn validate_value_against_schema(schema: &Value, value: &Value, path: &str) -> R
     if let Some(items) = value.as_array() {
         if let Some(item_schema) = schema_obj.get("items") {
             for (idx, item) in items.iter().enumerate() {
-                validate_value_against_schema(item_schema, item, &format!("{path}[{idx}]"))?;
+                validate_value_against_schema_depth(
+                    item_schema,
+                    item,
+                    &format!("{path}[{idx}]"),
+                    depth + 1,
+                )?;
             }
         }
     }

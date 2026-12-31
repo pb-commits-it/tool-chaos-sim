@@ -10,6 +10,7 @@ use std::path::Path;
 use tool_chaos_core::cassette::Cassette;
 use tool_chaos_core::dag::{run_dag_suite_checked, DagConfig, DagSession, DagSpec};
 use tool_chaos_core::fault::{FaultSchedule, FaultState};
+use tool_chaos_core::fuzz::{run_adversarial_fuzz, FuzzCategory, FuzzConfig};
 use tool_chaos_core::invariants::InvariantConfig;
 use tool_chaos_core::metrics::{SuiteReport, SuiteRuntimeMode};
 use tool_chaos_core::protocol::{JsonRpcId, JsonRpcMessage};
@@ -634,6 +635,28 @@ fn export_junit_xml(suite_report_json: &str, runtime: &str) -> PyResult<String> 
     render_junit_xml(&report, runtime).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
+#[pyfunction]
+#[pyo3(signature = (cases=300, seed=20_261_223, category="all", omit_timing=false))]
+fn run_adversarial_fuzz_json(
+    py: Python<'_>,
+    cases: usize,
+    seed: u64,
+    category: &str,
+    omit_timing: bool,
+) -> PyResult<String> {
+    let parsed_cat =
+        FuzzCategory::parse(category).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let cfg = FuzzConfig {
+        cases,
+        seed,
+        category: parsed_cat,
+    };
+    let report = py
+        .detach(|| run_adversarial_fuzz(&cfg, omit_timing))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    serde_json::to_string(&report).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_suite_json, m)?)?;
@@ -646,6 +669,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(build_scorecard_json, m)?)?;
     m.add_function(wrap_pyfunction!(export_sarif_json, m)?)?;
     m.add_function(wrap_pyfunction!(export_junit_xml, m)?)?;
+    m.add_function(wrap_pyfunction!(run_adversarial_fuzz_json, m)?)?;
     m.add_function(wrap_pyfunction!(demo_ops_cassette_json, m)?)?;
     m.add_function(wrap_pyfunction!(load_and_verify_cassette_json, m)?)?;
     m.add_function(wrap_pyfunction!(generate_scenarios_json, m)?)?;

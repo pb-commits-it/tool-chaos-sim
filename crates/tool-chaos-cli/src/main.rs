@@ -10,6 +10,7 @@ use std::time::Duration;
 use tool_chaos_core::cassette::Cassette;
 use tool_chaos_core::dag::{run_custom_dag_spec, run_dag_suite_checked, DagSpec};
 use tool_chaos_core::fault::{ExpectedResolution, FaultSchedule};
+use tool_chaos_core::fuzz::{run_adversarial_fuzz, FuzzCategory, FuzzConfig};
 use tool_chaos_core::invariants::InvariantConfig;
 use tool_chaos_core::metrics::SuiteRuntimeMode;
 use tool_chaos_core::proxy::sse::{SseLiveProxyConfig, SseProxyConfig, SseProxyHandle};
@@ -259,6 +260,27 @@ enum Commands {
         /// Exit with code 2 if the quality gate fails.
         #[arg(long)]
         enforce_gate: bool,
+    },
+    /// Run deterministic seeded adversarial fuzzing (schema drift, poisoned pagination, idempotency).
+    Fuzz {
+        /// Number of adversarial fuzz cases to execute (1..=10000).
+        #[arg(long, default_value_t = 300)]
+        cases: usize,
+        /// Deterministic 64-bit PRNG seed.
+        #[arg(long, default_value_t = 20_261_223)]
+        seed: u64,
+        /// Adversarial category (`all`, `schema-drift`, `poisoned-pagination`, `idempotency-attack`).
+        #[arg(long, default_value = "all")]
+        category: String,
+        /// Optional path to write the fuzz JSON report.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Omit wall-clock timing fields for byte-identical deterministic JSON output.
+        #[arg(long)]
+        omit_timing: bool,
+        /// Exit with code 2 if any adversarial fuzz case fails.
+        #[arg(long)]
+        strict: bool,
     },
 }
 
@@ -1155,6 +1177,51 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 for fail in &scorecard.gate.failures {
                     eprintln!("gate failure [{}]: {}", fail.metric, fail.message);
                 }
+                return Ok(ExitCode::from(2));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Fuzz {
+            cases,
+            seed,
+            category,
+            output,
+            omit_timing,
+            strict,
+        } => {
+            let parsed_cat = FuzzCategory::parse(&category).map_err(|e| e.to_string())?;
+            let cfg = FuzzConfig {
+                cases,
+                seed,
+                category: parsed_cat,
+            };
+            let report = run_adversarial_fuzz(&cfg, omit_timing).map_err(|e| e.to_string())?;
+            if let Some(ref path) = output {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("create output dir: {e}"))?;
+                    }
+                }
+                let json = serde_json::to_string_pretty(&report)
+                    .map_err(|e| format!("serialize fuzz report: {e}"))?;
+                std::fs::write(path, json).map_err(|e| format!("write {}: {e}", path.display()))?;
+            }
+            println!(
+                "tool-chaos-sim fuzz | cases={} passed={} failed={} sha256={}{}",
+                report.cases_executed,
+                report.passed_cases,
+                report.failed_cases,
+                &report.deterministic_sha256[..16],
+                report
+                    .elapsed_ms
+                    .map_or_else(String::new, |ms| format!(" elapsed={ms}ms"))
+            );
+            if strict && report.failed_cases > 0 {
+                eprintln!(
+                    "adversarial fuzz strict check failed ({} failing case(s))",
+                    report.failed_cases
+                );
                 return Ok(ExitCode::from(2));
             }
             Ok(ExitCode::SUCCESS)
