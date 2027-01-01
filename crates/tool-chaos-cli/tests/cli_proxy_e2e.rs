@@ -149,7 +149,93 @@ fn cli_probe_strict_is_deterministic_with_omit_timing() {
     assert_eq!(parsed["total_probes"], 10);
     assert_eq!(parsed["resilient_passed"], 10);
     assert_eq!(parsed["resilient_failed"], 0);
-    assert!(parsed["naive_failed"].as_u64().unwrap_or(0) >= 8);
+    assert_eq!(parsed["naive_passed"], 0);
+    assert_eq!(parsed["naive_failed"], 10);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_probe_stdio_and_all_strict_succeed_with_empty_path() {
+    let bin = env!("CARGO_BIN_EXE_tool-chaos-sim");
+    let tmp = std::env::temp_dir().join(format!(
+        "tool-chaos-cli-probe-empty-path-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    let run1 = tmp.join("stdio1.json");
+    let run2 = tmp.join("stdio2.json");
+
+    for out_path in [&run1, &run2] {
+        let out = Command::new(bin)
+            .env("PATH", "")
+            .args([
+                "probe",
+                "--seed",
+                "20261223",
+                "--transport",
+                "stdio",
+                "--omit-timing",
+                "--strict",
+                "--output",
+            ])
+            .arg(out_path)
+            .output()
+            .expect("run probe stdio with empty PATH");
+        assert!(
+            out.status.success(),
+            "probe --transport stdio --strict failed with empty PATH: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let b1 = std::fs::read(&run1).expect("read stdio1");
+    let b2 = std::fs::read(&run2).expect("read stdio2");
+    assert_eq!(
+        b1, b2,
+        "probe --transport stdio --omit-timing must be byte-identical with empty PATH"
+    );
+
+    let parsed: Value = serde_json::from_slice(&b1).expect("parse stdio probe json");
+    assert_eq!(parsed["total_probes"], 5);
+    assert_eq!(parsed["resilient_passed"], 5);
+    assert_eq!(parsed["resilient_failed"], 0);
+    assert_eq!(parsed["naive_passed"], 0);
+    assert_eq!(parsed["naive_failed"], 5);
+    assert_eq!(
+        parsed["deterministic_sha256"]
+            .as_str()
+            .map(str::len)
+            .unwrap_or(0),
+        64
+    );
+
+    // Also confirm `--transport all --strict` succeeds with empty PATH (zero python3).
+    let all_out = Command::new(bin)
+        .env("PATH", "")
+        .args([
+            "probe",
+            "--seed",
+            "20261223",
+            "--transport",
+            "all",
+            "--omit-timing",
+            "--strict",
+        ])
+        .output()
+        .expect("run probe all with empty PATH");
+    assert!(
+        all_out.status.success(),
+        "probe --transport all --strict failed with empty PATH: stderr={}",
+        String::from_utf8_lossy(&all_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&all_out.stdout);
+    assert!(
+        stdout.contains("resilient=10/10 naive=0/10"),
+        "unexpected stdout: {stdout}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

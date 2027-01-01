@@ -33,7 +33,7 @@ All numbers below were measured offline on CPU (`8-core x86_64 Linux host`, rele
 | Loopback HTTP/MCP proxy round-trip (`n = 100`) | **0.08 ms p50** / **0.10 ms p95** | Zero-poll blocking `std::net` listener |
 | Rust CLI DAG 100 scenarios (`--runtime compare`, 10 trials) | **11.0 ms median** (`10.6–12.1 ms`) | `100/100` resilient pass, causal barriers & fan-out |
 | `ddmin` trace shrink (`30 -> 2` calls, 10 trials) | **1.4 ms median** (`1.4–1.5 ms`) | Verified 1-minimal reproducer + minimized cassette |
-| MCP stream & cancellation probes (`10` probes, 10 trials) | **151.8 ms median** (`151.7–152.5 ms`) | Includes live in-flight `notifications/cancelled` race |
+| MCP stream & cancellation probes (`10` probes, 10 trials) | **160.8 ms median** (`154.7–170.0 ms`) | Live HTTP/SSE & in-process `stdio` cancel/framing probes |
 | Scorecard + SARIF 2.1.0 + JUnit XML (`500` detailed runs, 10 trials) | **22.5 ms median** (`21.8–23.1 ms`) | Grade `A` (`97.68`) resilient vs Grade `F` naive |
 | Adversarial fuzz suite (`300` seeded cases, 10 trials) | **71.6 ms median** (`70.8–74.4 ms`) | `300/300` schema-drift, pagination, & idempotency checks |
 | Canonical step-transition coverage (`compare`, `n = 500`) | **18 / 18 (100.0%)** | Deterministic report SHA-256 `1be617629d17d3a9` |

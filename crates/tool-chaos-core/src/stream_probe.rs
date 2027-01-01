@@ -13,7 +13,7 @@ use crate::proxy::http::{
     extract_jsonrpc_from_http_response, read_http_request, read_http_response, HttpResponse,
 };
 use crate::proxy::sse::{SseProxyConfig, SseProxyHandle, StreamChaosProfile};
-use crate::proxy::stdio::{run_stdio_proxy_with_timeout, StdioProxyOptions};
+use crate::proxy::stdio::{run_stdio_proxy_over_streams, StdioStreamConfig};
 use crate::proxy::ClientScope;
 use crate::rng::SeededRng;
 use crate::suite::demo_ops_cassette;
@@ -22,7 +22,6 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -274,6 +273,83 @@ impl ResilientStreamClient {
             .enumerate()
             .all(|(slot, id)| by_id.get(id) == Some(&slot));
         (ok, bytes)
+    }
+
+    /// Runs an in-flight `notifications/cancelled` race through the live `stdio` proxy over
+    /// loopback byte pipes, confirming deterministic progress readiness, suppression of the
+    /// cancelled request's late ghost reply, and delivery of subsequent responses.
+    fn run_stdio_cancel_race(&self) -> (bool, u32) {
+        (|| -> Option<(bool, u32)> {
+            let (mut client_tx, proxy_in) = loopback_byte_pipe().ok()?;
+            let (up_in, srv_in) = loopback_byte_pipe().ok()?;
+            let (srv_out, up_out) = loopback_byte_pipe().ok()?;
+            let upstream_thread = spawn_stdio_cancel_upstream(srv_in, srv_out);
+            let (out_tx, out_rx) = mpsc::channel();
+
+            let proxy_thread = thread::spawn(move || {
+                let mut writer = ChannelLineWriter::new(out_tx);
+                let rep = run_stdio_proxy_over_streams(
+                    BufReader::new(proxy_in),
+                    &mut writer,
+                    up_out,
+                    up_in,
+                    StdioStreamConfig {
+                        schedule: FaultSchedule::named(
+                            "clean",
+                            vec![],
+                            ExpectedResolution::MustRecover,
+                        ),
+                        seed: 1,
+                        invariants: InvariantConfig::default(),
+                        baseline_healthy_calls: 1,
+                        cassette_out: None,
+                        report_out: None,
+                        enforce_invariants: false,
+                        upstream_timeout: Duration::from_secs(5),
+                    },
+                )
+                .ok()?;
+                Some((writer.all_bytes, rep))
+            });
+
+            writeln!(client_tx, r#"{{"jsonrpc":"2.0","id":99,"method":"ping"}}"#).ok()?;
+            client_tx.flush().ok()?;
+            let ready_line = out_rx.recv_timeout(Duration::from_secs(3)).ok()?;
+            let got_progress = matches!(
+                JsonRpcMessage::parse_line(ready_line.trim()),
+                Ok(JsonRpcMessage::Notification(n)) if n.method == METHOD_PROGRESS
+            );
+
+            writeln!(
+                client_tx,
+                r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":99}}}}"#
+            )
+            .ok()?;
+            writeln!(client_tx, r#"{{"jsonrpc":"2.0","id":100,"method":"ping"}}"#).ok()?;
+            client_tx.flush().ok()?;
+
+            let mut saw_100 = false;
+            let mut saw_ghost_99 = false;
+            while let Ok(line) = out_rx.recv_timeout(Duration::from_secs(3)) {
+                if let Ok(JsonRpcMessage::Response(r)) = JsonRpcMessage::parse_line(line.trim()) {
+                    if r.id == JsonRpcId::Number(99) {
+                        saw_ghost_99 = true;
+                    }
+                    if r.id == JsonRpcId::Number(100) {
+                        saw_100 = true;
+                        break;
+                    }
+                }
+            }
+            drop(client_tx);
+
+            let (_raw, rep) = proxy_thread.join().ok().flatten()?;
+            let _ = upstream_thread.join();
+            let ok =
+                got_progress && saw_100 && !saw_ghost_99 && rep.suppressed_ghost_responses == 1;
+            Some((ok, rep.suppressed_ghost_responses))
+        })()
+        .unwrap_or((false, 0))
     }
 
     /// Parses a live `stdio` proxy response line and verifies the expected JSON-RPC ID and
@@ -576,49 +652,71 @@ impl NaiveStreamClient {
                 })
     }
 
-    /// Reads a single `chunk_size`-byte fragment directly from a live `stdio` subprocess pipe
-    /// without buffering until `\n` and tries to parse it as UTF-8 JSON-RPC.
-    fn read_stdio_single_pipe_fragment(
+    /// Talks directly to a live `stdio` upstream over byte pipes without client-side cancellation
+    /// filtering; returns `(true, ghost_bytes)` only if no late ghost result for `id 99` is
+    /// accepted.
+    fn run_stdio_cancel_ignoring_cancels<W: Write, R: Read>(
         &self,
-        py_server: &str,
-        req_line: &str,
-        chunk_size: usize,
-        expected_id: &JsonRpcId,
-        expected_label: &str,
-    ) -> bool {
-        let Ok(mut child) = Command::new("python3")
-            .args(["-u", "-c", py_server])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            return false;
-        };
-        let Some(mut up_in) = child.stdin.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return false;
-        };
-        let Some(mut up_out) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return false;
-        };
-        if up_in.write_all(req_line.as_bytes()).is_err() || up_in.flush().is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return false;
+        mut up_in: W,
+        up_out: R,
+    ) -> (bool, usize) {
+        let mut reader = BufReader::new(up_out);
+        if writeln!(up_in, r#"{{"jsonrpc":"2.0","id":99,"method":"ping"}}"#).is_err()
+            || up_in.flush().is_err()
+        {
+            return (false, 0);
+        }
+        let mut ready = String::new();
+        if reader.read_line(&mut ready).is_err() {
+            return (false, 0);
+        }
+
+        if writeln!(
+            up_in,
+            r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":99}}}}"#
+        )
+        .is_err()
+            || writeln!(up_in, r#"{{"jsonrpc":"2.0","id":100,"method":"ping"}}"#).is_err()
+            || up_in.flush().is_err()
+        {
+            return (false, 0);
         }
         drop(up_in);
 
-        let mut buf = vec![0u8; chunk_size];
-        let n = up_out.read(&mut buf).unwrap_or(0);
-        // Drain remaining stdout so child exits cleanly without SIGPIPE noise.
-        let mut sink = Vec::new();
-        let _ = up_out.read_to_end(&mut sink);
-        let _ = child.wait();
+        let mut accepted_ghost_99 = false;
+        let mut ghost_len = 0usize;
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Ok(JsonRpcMessage::Response(r)) = JsonRpcMessage::parse_line(line.trim()) {
+                if r.id == JsonRpcId::Number(99) && r.result.is_some() {
+                    accepted_ghost_99 = true;
+                    ghost_len = line.trim().len();
+                }
+            }
+            line.clear();
+        }
+        (!accepted_ghost_99, ghost_len)
+    }
 
+    /// Performs a single `read()` into a normal `4096`-byte buffer from a `stdio` byte stream
+    /// without buffering until `\n`, then immediately parses UTF-8 and JSON-RPC.
+    ///
+    /// Succeeds when an upstream delivers a complete JSON-RPC line in one write, and fails when
+    /// the upstream fragments the line across multiple writes/reads.
+    #[must_use]
+    pub fn read_stdio_single_read<R: Read>(
+        &self,
+        mut reader: R,
+        expected_id: &JsonRpcId,
+        expected_label: &str,
+    ) -> bool {
+        let mut buf = [0u8; 4096];
+        let Ok(n) = reader.read(&mut buf) else {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
         let Ok(s) = std::str::from_utf8(&buf[..n]) else {
             return false;
         };
@@ -635,30 +733,21 @@ impl NaiveStreamClient {
         }
     }
 
-    /// Reads raw stdout from a live `stdio` subprocess until EOF and leniently treats a clean
-    /// process exit (`status.success()`) with non-empty output as success without validating
-    /// trailing `\n` or complete JSON-RPC syntax.
-    fn send_stdio_eof_lenient(&self, py_server: &str, req_line: &str) -> Result<usize, ()> {
-        let mut child = Command::new("python3")
-            .args(["-u", "-c", py_server])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| ())?;
-        let mut up_in = child.stdin.take().ok_or(())?;
+    /// Reads raw stdout from a live `stdio` byte pipe until EOF and leniently treats any non-empty
+    /// stream ending in clean EOF as success without validating trailing `\n` or complete JSON-RPC
+    /// syntax.
+    fn send_stdio_eof_lenient<W: Write, R: Read>(
+        &self,
+        mut up_in: W,
+        mut up_out: R,
+        req_line: &str,
+    ) -> Result<usize, ()> {
         up_in.write_all(req_line.as_bytes()).map_err(|_| ())?;
         up_in.flush().map_err(|_| ())?;
         drop(up_in);
         let mut raw = Vec::new();
-        child
-            .stdout
-            .take()
-            .ok_or(())?
-            .read_to_end(&mut raw)
-            .map_err(|_| ())?;
-        let status = child.wait().map_err(|_| ())?;
-        if status.success() && !raw.is_empty() {
+        up_out.read_to_end(&mut raw).map_err(|_| ())?;
+        if !raw.is_empty() {
             Ok(raw.len())
         } else {
             Err(())
@@ -853,6 +942,264 @@ impl Write for ChannelLineWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Creates a connected loopback OS TCP socket pair `(writer, reader)` acting as an in-process
+/// unidirectional byte pipe with `TCP_NODELAY` enabled and zero external process dependencies.
+fn loopback_byte_pipe() -> std::io::Result<(TcpStream, TcpStream)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let writer = TcpStream::connect(addr)?;
+    let (reader, _) = listener.accept()?;
+    let _ = writer.set_nodelay(true);
+    let _ = reader.set_nodelay(true);
+    let _ = writer.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = reader.set_read_timeout(Some(Duration::from_secs(5)));
+    Ok((writer, reader))
+}
+
+/// Transparent `Read` wrapper forwarding the caller's exact buffer untouched to `inner.read(buf)`
+/// and signaling `tx` after each non-empty OS read so a fragmenting writer releases the next chunk
+/// deterministically without kernel buffer coalescing.
+struct SignalOnRead<R> {
+    inner: R,
+    tx: mpsc::Sender<()>,
+}
+
+impl<R> SignalOnRead<R> {
+    fn new(inner: R, tx: mpsc::Sender<()>) -> Self {
+        Self { inner, tx }
+    }
+}
+
+impl<R: Read> Read for SignalOnRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            let _ = self.tx.send(());
+        }
+        Ok(n)
+    }
+}
+
+fn spawn_stdio_cancel_upstream(
+    srv_in: TcpStream,
+    mut srv_out: TcpStream,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let reader = BufReader::new(srv_in);
+        for line in reader.lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if msg.get("method").and_then(Value::as_str) == Some(METHOD_CANCELLED) {
+                let rid = msg
+                    .get("params")
+                    .and_then(|p| p.get("requestId"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let ghost = json!({"jsonrpc": "2.0", "id": rid, "result": {"ghost": true}});
+                if writeln!(srv_out, "{ghost}").is_err() || srv_out.flush().is_err() {
+                    break;
+                }
+                continue;
+            }
+            if let Some(rid) = msg.get("id") {
+                if rid == &json!(99) {
+                    let prog = json!({
+                        "jsonrpc": "2.0",
+                        "method": METHOD_PROGRESS,
+                        "params": {"progressToken": "ready-99", "progress": 1, "total": 1}
+                    });
+                    if writeln!(srv_out, "{prog}").is_err() || srv_out.flush().is_err() {
+                        break;
+                    }
+                } else {
+                    let done = json!({"jsonrpc": "2.0", "id": rid, "result": {"done": true}});
+                    if writeln!(srv_out, "{done}").is_err() || srv_out.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn spawn_stdio_fragmenting_upstream(
+    srv_in: TcpStream,
+    mut srv_out: TcpStream,
+    fragment_chunk_bytes: Option<usize>,
+    ack_rx: Option<mpsc::Receiver<()>>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let reader = BufReader::new(srv_in);
+        for line in reader.lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let rid = msg.get("id").cloned().unwrap_or(Value::Null);
+            let mut payload = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {"label": "€売上-stdio", "ok": true}
+            }))
+            .unwrap_or_default();
+            payload.push(b'\n');
+
+            match fragment_chunk_bytes.filter(|&sz| sz > 0) {
+                Some(chunk_sz) => {
+                    let mut offset = 0usize;
+                    while offset < payload.len() {
+                        let end = (offset + chunk_sz).min(payload.len());
+                        if srv_out.write_all(&payload[offset..end]).is_err()
+                            || srv_out.flush().is_err()
+                        {
+                            return;
+                        }
+                        offset = end;
+                        if offset < payload.len() {
+                            if let Some(ref rx) = ack_rx {
+                                if rx.recv_timeout(Duration::from_secs(2)).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if srv_out.write_all(&payload).is_err() || srv_out.flush().is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn spawn_stdio_eof_cut_upstream(
+    srv_in: TcpStream,
+    mut srv_out: TcpStream,
+    cut_pct: usize,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let reader = BufReader::new(srv_in);
+        for line in reader.lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let rid = msg.get("id").cloned().unwrap_or(Value::Null);
+            let full = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {"orders": [{"order_id": "ord-eof"}]}
+            }))
+            .unwrap_or_default();
+            let cut_len = ((full.len() * cut_pct) / 100).clamp(1, full.len().saturating_sub(1));
+            let _ = srv_out.write_all(&full[..cut_len]);
+            let _ = srv_out.flush();
+            // Abruptly close stdout mid-frame without trailing newline or complete JSON.
+            break;
+        }
+    })
+}
+
+fn spawn_stdio_progress_upstream(
+    srv_in: TcpStream,
+    mut srv_out: TcpStream,
+    n_progress: u32,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let reader = BufReader::new(srv_in);
+        for line in reader.lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let rid = msg.get("id").cloned().unwrap_or(Value::Null);
+            if writeln!(srv_out, "DEBUG: stray non-JSON stdout banner").is_err() {
+                break;
+            }
+            for step in 1..=n_progress {
+                let prog = json!({
+                    "jsonrpc": "2.0",
+                    "method": METHOD_PROGRESS,
+                    "params": {"progressToken": "stdio-tok", "progress": step, "total": n_progress}
+                });
+                if writeln!(srv_out, "{prog}").is_err() {
+                    return;
+                }
+            }
+            let resp = json!({"jsonrpc": "2.0", "id": rid, "result": {"ok": true}});
+            if writeln!(srv_out, "{resp}").is_err() || srv_out.flush().is_err() {
+                break;
+            }
+        }
+    })
+}
+
+fn spawn_stdio_out_of_order_upstream(
+    srv_in: TcpStream,
+    mut srv_out: TcpStream,
+    perm: Vec<usize>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let reader = BufReader::new(srv_in);
+        let mut reqs = Vec::new();
+        for line in reader.lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(msg) = serde_json::from_str::<Value>(trimmed) {
+                reqs.push(msg);
+            }
+        }
+        for idx in perm {
+            if let Some(req) = reqs.get(idx) {
+                let rid = req.get("id").cloned().unwrap_or(Value::Null);
+                let slot = req
+                    .get("params")
+                    .and_then(|p| p.get("slot"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let resp = json!({"jsonrpc": "2.0", "id": rid, "result": {"slot": slot}});
+                if writeln!(srv_out, "{resp}").is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = srv_out.flush();
+    })
 }
 
 fn probe_sse_cancel_inflight_race(seed: u64) -> ProbeOutcome {
@@ -1410,144 +1757,18 @@ fn probe_sse_out_of_order_correlation(rng: &mut SeededRng) -> ProbeOutcome {
 }
 
 fn probe_stdio_cancel_inflight_race() -> ProbeOutcome {
-    // Live upstream MCP stdio process: on id 99 emits a progress notification so the client knows
-    // deterministically (zero sleep) that 99 is in flight; on receiving notifications/cancelled
-    // immediately emits a late ghost response for the cancelled requestId.
-    let py_server = r#"
-import json, sys
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    if msg.get("method") == "notifications/cancelled":
-        rid = msg.get("params", {}).get("requestId")
-        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"ghost":True}}), flush=True)
-        continue
-    rid = msg.get("id")
-    if rid == 99:
-        print(json.dumps({"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"ready-99","progress":1,"total":1}}), flush=True)
-    else:
-        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"done":True}}), flush=True)
-"#;
+    let resilient = ResilientStreamClient;
+    let naive = NaiveStreamClient;
 
-    // 1. Resilient run through live run_stdio_proxy_with_timeout
-    let (resilient_passed, suppressed_ghost_responses) = (|| -> Option<(bool, u32)> {
-        let listener = TcpListener::bind("127.0.0.1:0").ok()?;
-        let addr = listener.local_addr().ok()?;
-        let mut client = TcpStream::connect(addr).ok()?;
-        let (srv_sock, _) = listener.accept().ok()?;
-        let (out_tx, out_rx) = mpsc::channel();
-        let cmd = vec![
-            "python3".to_string(),
-            "-u".to_string(),
-            "-c".to_string(),
-            py_server.to_string(),
-        ];
+    let (resilient_passed, suppressed_ghost_responses) = resilient.run_stdio_cancel_race();
 
-        let proxy_thread = thread::spawn(move || {
-            let mut writer = ChannelLineWriter::new(out_tx);
-            let rep = run_stdio_proxy_with_timeout(
-                BufReader::new(srv_sock),
-                &mut writer,
-                StdioProxyOptions {
-                    upstream_cmd: &cmd,
-                    schedule: FaultSchedule::named(
-                        "clean",
-                        vec![],
-                        ExpectedResolution::MustRecover,
-                    ),
-                    seed: 1,
-                    invariants: InvariantConfig::default(),
-                    baseline_healthy_calls: 1,
-                    cassette_out: None,
-                    report_out: None,
-                    enforce_invariants: false,
-                },
-                Duration::from_secs(5),
-            )
-            .ok()?;
-            Some((writer.all_bytes, rep))
-        });
-
-        writeln!(client, r#"{{"jsonrpc":"2.0","id":99,"method":"ping"}}"#).ok()?;
-        client.flush().ok()?;
-        let ready_line = out_rx.recv_timeout(Duration::from_secs(3)).ok()?;
-        let got_progress = matches!(
-            JsonRpcMessage::parse_line(ready_line.trim()),
-            Ok(JsonRpcMessage::Notification(n)) if n.method == METHOD_PROGRESS
-        );
-
-        writeln!(
-            client,
-            r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":99}}}}"#
-        )
-        .ok()?;
-        writeln!(client, r#"{{"jsonrpc":"2.0","id":100,"method":"ping"}}"#).ok()?;
-        client.flush().ok()?;
-
-        let mut saw_100 = false;
-        let mut saw_ghost_99 = false;
-        while let Ok(line) = out_rx.recv_timeout(Duration::from_secs(3)) {
-            if let Ok(JsonRpcMessage::Response(r)) = JsonRpcMessage::parse_line(line.trim()) {
-                if r.id == JsonRpcId::Number(99) {
-                    saw_ghost_99 = true;
-                }
-                if r.id == JsonRpcId::Number(100) {
-                    saw_100 = true;
-                    break;
-                }
-            }
-        }
-        drop(client);
-
-        let (_raw, rep) = proxy_thread.join().ok().flatten()?;
-        let ok = got_progress && saw_100 && !saw_ghost_99 && rep.suppressed_ghost_responses == 1;
-        Some((ok, rep.suppressed_ghost_responses))
-    })()
-    .unwrap_or((false, 0));
-
-    // 2. Naive client directly talking to the exact same live stdio upstream without proxy/client
-    //    cancellation filtering: receives and accepts the late ghost response for id 99.
     let (naive_passed, ghost_bytes) = (|| -> Option<(bool, usize)> {
-        let mut child = Command::new("python3")
-            .args(["-u", "-c", py_server])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut up_in = child.stdin.take()?;
-        let mut up_out = BufReader::new(child.stdout.take()?);
-
-        writeln!(up_in, r#"{{"jsonrpc":"2.0","id":99,"method":"ping"}}"#).ok()?;
-        up_in.flush().ok()?;
-        let mut ready = String::new();
-        let _ = up_out.read_line(&mut ready).ok()?;
-
-        writeln!(
-            up_in,
-            r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":99}}}}"#
-        )
-        .ok()?;
-        writeln!(up_in, r#"{{"jsonrpc":"2.0","id":100,"method":"ping"}}"#).ok()?;
-        up_in.flush().ok()?;
-        drop(up_in);
-
-        let mut accepted_ghost_99 = false;
-        let mut ghost_len = 0usize;
-        let mut line = String::new();
-        while up_out.read_line(&mut line).unwrap_or(0) > 0 {
-            if let Ok(JsonRpcMessage::Response(r)) = JsonRpcMessage::parse_line(line.trim()) {
-                if r.id == JsonRpcId::Number(99) && r.result.is_some() {
-                    accepted_ghost_99 = true;
-                    ghost_len = line.trim().len();
-                }
-            }
-            line.clear();
-        }
-        let _ = child.wait();
-        Some((!accepted_ghost_99, ghost_len))
+        let (up_in, srv_in) = loopback_byte_pipe().ok()?;
+        let (srv_out, up_out) = loopback_byte_pipe().ok()?;
+        let srv = spawn_stdio_cancel_upstream(srv_in, srv_out);
+        let outcome = naive.run_stdio_cancel_ignoring_cancels(up_in, up_out);
+        let _ = srv.join();
+        Some(outcome)
     })()
     .unwrap_or((false, 0));
 
@@ -1564,59 +1785,63 @@ for line in sys.stdin:
 
 fn probe_stdio_partial_frame_fragmentation(rng: &mut SeededRng) -> ProbeOutcome {
     let chunk_sz = 1 + rng.gen_below_usize(7);
-    let py_server = format!(
-        r#"
-import json, os, sys
-chunk_sz = {chunk_sz}
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    payload = (json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"label":"€売上-stdio","ok":True}}}}, ensure_ascii=False, separators=(",",":")) + "\n").encode("utf-8")
-    for i in range(0, len(payload), chunk_sz):
-        os.write(1, payload[i:i+chunk_sz])
-"#
-    );
-
-    let cmd = vec![
-        "python3".to_string(),
-        "-u".to_string(),
-        "-c".to_string(),
-        py_server.clone(),
-    ];
     let req_line = r#"{"jsonrpc":"2.0","id":"utf8-stdio","method":"ping"}"#.to_string() + "\n";
-    let mut proxy_out = Vec::new();
-    let proxy_ok = run_stdio_proxy_with_timeout(
-        BufReader::new(std::io::Cursor::new(req_line.as_bytes().to_vec())),
-        &mut proxy_out,
-        StdioProxyOptions {
-            upstream_cmd: &cmd,
-            schedule: FaultSchedule::named("clean", vec![], ExpectedResolution::MustRecover),
-            seed: 1,
-            invariants: InvariantConfig::default(),
-            baseline_healthy_calls: 1,
-            cassette_out: None,
-            report_out: None,
-            enforce_invariants: false,
-        },
-        Duration::from_secs(5),
-    )
-    .is_ok();
-
+    let target_id = JsonRpcId::String("utf8-stdio".to_string());
     let resilient = ResilientStreamClient;
     let naive = NaiveStreamClient;
-    let target_id = JsonRpcId::String("utf8-stdio".to_string());
 
-    let resilient_ok = proxy_ok
-        && resilient.parse_stdio_reassembled_response(&proxy_out, &target_id, "€売上-stdio");
-    let naive_ok = naive.read_stdio_single_pipe_fragment(
-        &py_server,
-        &req_line,
-        chunk_sz,
-        &target_id,
-        "€売上-stdio",
-    );
+    // 1. Resilient run through live stdio proxy over real loopback byte pipes with paced chunk_sz writes.
+    let (resilient_ok, bytes_reassembled) = (|| -> Option<(bool, usize)> {
+        let (up_in, srv_in) = loopback_byte_pipe().ok()?;
+        let (srv_out, up_out) = loopback_byte_pipe().ok()?;
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let srv = spawn_stdio_fragmenting_upstream(srv_in, srv_out, Some(chunk_sz), Some(ack_rx));
+
+        let mut proxy_out = Vec::new();
+        let proxy_ok = run_stdio_proxy_over_streams(
+            BufReader::new(std::io::Cursor::new(req_line.as_bytes().to_vec())),
+            &mut proxy_out,
+            SignalOnRead::new(up_out, ack_tx),
+            up_in,
+            StdioStreamConfig {
+                schedule: FaultSchedule::named("clean", vec![], ExpectedResolution::MustRecover),
+                seed: 1,
+                invariants: InvariantConfig::default(),
+                baseline_healthy_calls: 1,
+                cassette_out: None,
+                report_out: None,
+                enforce_invariants: false,
+                upstream_timeout: Duration::from_secs(5),
+            },
+        )
+        .is_ok();
+        let _ = srv.join();
+        let ok = proxy_ok
+            && resilient.parse_stdio_reassembled_response(&proxy_out, &target_id, "€売上-stdio");
+        Some((ok, proxy_out.len()))
+    })()
+    .unwrap_or((false, 0));
+
+    // 2. Naive client performs a single 4096-byte read directly on the fragmented byte pipe.
+    let naive_ok = (|| -> Option<bool> {
+        let (mut up_in, srv_in) = loopback_byte_pipe().ok()?;
+        let (srv_out, up_out) = loopback_byte_pipe().ok()?;
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let srv = spawn_stdio_fragmenting_upstream(srv_in, srv_out, Some(chunk_sz), Some(ack_rx));
+
+        up_in.write_all(req_line.as_bytes()).ok()?;
+        up_in.flush().ok()?;
+        drop(up_in);
+
+        let ok = naive.read_stdio_single_read(
+            SignalOnRead::new(up_out, ack_tx),
+            &target_id,
+            "€売上-stdio",
+        );
+        let _ = srv.join();
+        Some(ok)
+    })()
+    .unwrap_or(false);
 
     ProbeOutcome {
         kind: StreamProbeKind::PartialFrameFragmentation,
@@ -1627,64 +1852,59 @@ for line in sys.stdin:
             "live stdio proxy and line reader reassembled multibyte UTF-8 across {chunk_sz}-byte writes"
         ),
         suppressed_ghost_responses: 0,
-        bytes_reassembled: proxy_out.len(),
+        bytes_reassembled,
     }
 }
 
 fn probe_stdio_mid_stream_eof_cut(rng: &mut SeededRng) -> ProbeOutcome {
     let cut_pct = (35 + rng.gen_below_u64(30)) as usize;
-    let py_server = format!(
-        r#"
-import json, os, sys
-cut_pct = {cut_pct}
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    full = json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"orders":[{{"order_id":"ord-eof"}}]}}}}, separators=(",",":")).encode("utf-8")
-    cut_len = max(1, min(len(full) - 1, (len(full) * cut_pct) // 100))
-    os.write(1, full[:cut_len])
-    os._exit(0)
-"#
-    );
-
     let req_line = r#"{"jsonrpc":"2.0","id":55,"method":"tools/call","params":{"name":"search_orders","arguments":{"query":"priority"}}}"#.to_string() + "\n";
-
-    // 1. Resilient run through live run_stdio_proxy_with_timeout
-    let cmd = vec![
-        "python3".to_string(),
-        "-u".to_string(),
-        "-c".to_string(),
-        py_server.clone(),
-    ];
-    let mut proxy_out = Vec::new();
-    let proxy_ran = run_stdio_proxy_with_timeout(
-        BufReader::new(std::io::Cursor::new(req_line.as_bytes().to_vec())),
-        &mut proxy_out,
-        StdioProxyOptions {
-            upstream_cmd: &cmd,
-            schedule: FaultSchedule::named("clean", vec![], ExpectedResolution::MustRecover),
-            seed: 1,
-            invariants: InvariantConfig::default(),
-            baseline_healthy_calls: 1,
-            cassette_out: None,
-            report_out: None,
-            enforce_invariants: false,
-        },
-        Duration::from_secs(5),
-    )
-    .is_ok();
-
     let resilient = ResilientStreamClient;
     let naive = NaiveStreamClient;
-    let resilient_ok =
-        proxy_ran && resilient.verify_stdio_rejected_truncated(&proxy_out, &JsonRpcId::Number(55));
 
-    // 2. Naive client reads raw bytes directly from the exact same crashing upstream subprocess
-    let naive_outcome = naive.send_stdio_eof_lenient(&py_server, &req_line);
-    let cut_bytes_len = naive_outcome.unwrap_or(0);
-    let naive_passed = naive_outcome.is_err();
+    // 1. Resilient run through live stdio proxy wired to the abrupt-EOF upstream.
+    let resilient_ok = (|| -> Option<bool> {
+        let (up_in, srv_in) = loopback_byte_pipe().ok()?;
+        let (srv_out, up_out) = loopback_byte_pipe().ok()?;
+        let srv = spawn_stdio_eof_cut_upstream(srv_in, srv_out, cut_pct);
+
+        let mut proxy_out = Vec::new();
+        let proxy_ran = run_stdio_proxy_over_streams(
+            BufReader::new(std::io::Cursor::new(req_line.as_bytes().to_vec())),
+            &mut proxy_out,
+            up_out,
+            up_in,
+            StdioStreamConfig {
+                schedule: FaultSchedule::named("clean", vec![], ExpectedResolution::MustRecover),
+                seed: 1,
+                invariants: InvariantConfig::default(),
+                baseline_healthy_calls: 1,
+                cassette_out: None,
+                report_out: None,
+                enforce_invariants: false,
+                upstream_timeout: Duration::from_secs(5),
+            },
+        )
+        .is_ok();
+        let _ = srv.join();
+        Some(
+            proxy_ran
+                && resilient.verify_stdio_rejected_truncated(&proxy_out, &JsonRpcId::Number(55)),
+        )
+    })()
+    .unwrap_or(false);
+
+    // 2. Naive client reads raw bytes directly from the exact same abrupt-EOF upstream.
+    let (naive_passed, cut_bytes_len) = (|| -> Option<(bool, usize)> {
+        let (up_in, srv_in) = loopback_byte_pipe().ok()?;
+        let (srv_out, up_out) = loopback_byte_pipe().ok()?;
+        let srv = spawn_stdio_eof_cut_upstream(srv_in, srv_out, cut_pct);
+        let outcome = naive.send_stdio_eof_lenient(up_in, up_out, &req_line);
+        let _ = srv.join();
+        let cut_len = outcome.unwrap_or(0);
+        Some((outcome.is_err(), cut_len))
+    })()
+    .unwrap_or((false, 0));
 
     ProbeOutcome {
         kind: StreamProbeKind::MidStreamEofCut,
@@ -1699,50 +1919,38 @@ for line in sys.stdin:
 
 fn probe_stdio_progress_notification_flood(rng: &mut SeededRng) -> ProbeOutcome {
     let n_progress = 3 + (rng.gen_below_u64(5) as u32);
-    let py_server = format!(
-        r#"
-import json, sys
-n_prog = {n_progress}
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    print("DEBUG: stray non-JSON stdout banner", flush=True)
-    for step in range(1, n_prog + 1):
-        print(json.dumps({{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"stdio-tok","progress":step,"total":n_prog}}}}, separators=(",",":")), flush=True)
-    print(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"ok":True}}}}, separators=(",",":")), flush=True)
-"#
-    );
-
-    let cmd = vec![
-        "python3".to_string(),
-        "-u".to_string(),
-        "-c".to_string(),
-        py_server,
-    ];
     let req_line = r#"{"jsonrpc":"2.0","id":61,"method":"ping","params":{"_meta":{"progressToken":"stdio-tok"}}}"#.to_string() + "\n";
-    let mut proxy_out = Vec::new();
-    let proxy_ok = run_stdio_proxy_with_timeout(
-        BufReader::new(std::io::Cursor::new(req_line.into_bytes())),
-        &mut proxy_out,
-        StdioProxyOptions {
-            upstream_cmd: &cmd,
-            schedule: FaultSchedule::named("clean", vec![], ExpectedResolution::MustRecover),
-            seed: 1,
-            invariants: InvariantConfig::default(),
-            baseline_healthy_calls: 1,
-            cassette_out: None,
-            report_out: None,
-            enforce_invariants: false,
-        },
-        Duration::from_secs(5),
-    )
-    .is_ok();
-
-    let out_text = String::from_utf8(proxy_out).unwrap_or_default();
     let resilient = ResilientStreamClient;
     let naive = NaiveStreamClient;
+
+    let (proxy_ok, out_text) = (|| -> Option<(bool, String)> {
+        let (up_in, srv_in) = loopback_byte_pipe().ok()?;
+        let (srv_out, up_out) = loopback_byte_pipe().ok()?;
+        let srv = spawn_stdio_progress_upstream(srv_in, srv_out, n_progress);
+
+        let mut proxy_out = Vec::new();
+        let ok = run_stdio_proxy_over_streams(
+            BufReader::new(std::io::Cursor::new(req_line.into_bytes())),
+            &mut proxy_out,
+            up_out,
+            up_in,
+            StdioStreamConfig {
+                schedule: FaultSchedule::named("clean", vec![], ExpectedResolution::MustRecover),
+                seed: 1,
+                invariants: InvariantConfig::default(),
+                baseline_healthy_calls: 1,
+                cassette_out: None,
+                report_out: None,
+                enforce_invariants: false,
+                upstream_timeout: Duration::from_secs(5),
+            },
+        )
+        .is_ok();
+        let _ = srv.join();
+        Some((ok, String::from_utf8(proxy_out).unwrap_or_default()))
+    })()
+    .unwrap_or_default();
+
     let resilient_passed =
         proxy_ok && resilient.drain_stdio_progress(&out_text, &JsonRpcId::Number(61), n_progress);
     let naive_passed =
@@ -1769,25 +1977,6 @@ fn probe_stdio_out_of_order_correlation(rng: &mut SeededRng) -> ProbeOutcome {
         JsonRpcId::String("2".to_string()),
     ];
     let perm = deterministic_non_identity_permutation(rng, expected_ids.len());
-    let perm_csv = perm
-        .iter()
-        .map(usize::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-
-    let py_server = r#"
-import json, sys
-order = [int(x) for x in sys.argv[1].split(",")]
-reqs = []
-for line in sys.stdin:
-    line = line.strip()
-    if line:
-        reqs.append(json.loads(line))
-for idx in order:
-    req = reqs[idx]
-    slot = req.get("params", {}).get("slot", 0)
-    print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"slot":slot}}, separators=(",",":")), flush=True)
-"#;
 
     let batch_lines = [
         r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"slot":0}}"#,
@@ -1799,21 +1988,18 @@ for idx in order:
         + "\n";
 
     let run_batch = || -> Option<(String, bool)> {
-        let mut child = Command::new("python3")
-            .args(["-u", "-c", py_server, &perm_csv])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut up_in = child.stdin.take()?;
+        let (mut up_in, srv_in) = loopback_byte_pipe().ok()?;
+        let (srv_out, mut up_out) = loopback_byte_pipe().ok()?;
+        let srv = spawn_stdio_out_of_order_upstream(srv_in, srv_out, perm.clone());
+
         up_in.write_all(batch_lines.as_bytes()).ok()?;
         up_in.flush().ok()?;
         drop(up_in);
+
         let mut raw = String::new();
-        child.stdout.take()?.read_to_string(&mut raw).ok()?;
-        let status = child.wait().ok()?;
-        Some((raw, status.success()))
+        up_out.read_to_string(&mut raw).ok()?;
+        let ok = srv.join().is_ok();
+        Some((raw, ok))
     };
 
     let resilient = ResilientStreamClient;
@@ -1833,5 +2019,92 @@ for idx in order:
                 .to_string(),
         suppressed_ghost_responses: 0,
         bytes_reassembled: res_stdout.len(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn naive_stdio_single_read_succeeds_on_whole_line_and_fails_on_fragmented_writes() {
+        let req_line = r#"{"jsonrpc":"2.0","id":"utf8-stdio","method":"ping"}"#.to_string() + "\n";
+        let target_id = JsonRpcId::String("utf8-stdio".to_string());
+        let naive = NaiveStreamClient;
+
+        // 1. Unfragmented whole-line write over a real loopback OS byte pipe -> naive SUCCEEDS!
+        {
+            let (mut up_in, srv_in) = loopback_byte_pipe().expect("pipe in");
+            let (srv_out, up_out) = loopback_byte_pipe().expect("pipe out");
+            let srv = spawn_stdio_fragmenting_upstream(srv_in, srv_out, None, None);
+            up_in.write_all(req_line.as_bytes()).expect("write req");
+            up_in.flush().expect("flush req");
+            drop(up_in);
+
+            assert!(
+                naive.read_stdio_single_read(up_out, &target_id, "€売上-stdio"),
+                "naive 4096-byte single-read client must succeed when upstream writes a complete line"
+            );
+            srv.join().expect("join unfragmented server");
+        }
+
+        // 2. Fragmented write over a raw unwrapped loopback OS byte pipe -> naive FAILS!
+        {
+            let (mut up_in, srv_in) = loopback_byte_pipe().expect("pipe in");
+            let (srv_out, up_out) = loopback_byte_pipe().expect("pipe out");
+            let (release_tx, release_rx) = mpsc::channel();
+            let srv = spawn_stdio_fragmenting_upstream(srv_in, srv_out, Some(3), Some(release_rx));
+            up_in.write_all(req_line.as_bytes()).expect("write req");
+            up_in.flush().expect("flush req");
+            drop(up_in);
+
+            assert!(
+                !naive.read_stdio_single_read(up_out, &target_id, "€売上-stdio"),
+                "naive single-read client must fail when upstream fragments the line across writes"
+            );
+            drop(release_tx);
+            srv.join().expect("join fragmented server");
+        }
+
+        // 3. Same fragmented write through live stdio proxy + ResilientStreamClient -> SUCCEEDS!
+        {
+            let (up_in, srv_in) = loopback_byte_pipe().expect("pipe in");
+            let (srv_out, up_out) = loopback_byte_pipe().expect("pipe out");
+            let (ack_tx, ack_rx) = mpsc::channel();
+            let srv = spawn_stdio_fragmenting_upstream(srv_in, srv_out, Some(3), Some(ack_rx));
+
+            let mut proxy_out = Vec::new();
+            run_stdio_proxy_over_streams(
+                BufReader::new(std::io::Cursor::new(req_line.into_bytes())),
+                &mut proxy_out,
+                SignalOnRead::new(up_out, ack_tx),
+                up_in,
+                StdioStreamConfig {
+                    schedule: FaultSchedule::named(
+                        "clean",
+                        vec![],
+                        ExpectedResolution::MustRecover,
+                    ),
+                    seed: 1,
+                    invariants: InvariantConfig::default(),
+                    baseline_healthy_calls: 1,
+                    cassette_out: None,
+                    report_out: None,
+                    enforce_invariants: false,
+                    upstream_timeout: Duration::from_secs(5),
+                },
+            )
+            .expect("live stdio proxy over streams");
+            srv.join().expect("join paced-fragmented server");
+
+            assert!(
+                ResilientStreamClient.parse_stdio_reassembled_response(
+                    &proxy_out,
+                    &target_id,
+                    "€売上-stdio",
+                ),
+                "live stdio proxy + resilient reader must reassemble 3-byte fragmented UTF-8"
+            );
+        }
     }
 }

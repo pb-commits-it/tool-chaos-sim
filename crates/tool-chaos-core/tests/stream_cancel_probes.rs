@@ -16,7 +16,9 @@ use tool_chaos_core::proxy::stdio::{
 };
 use tool_chaos_core::proxy::{ClientScope, InFlightCancelTracker, MAX_IN_FLIGHT_REQUESTS};
 use tool_chaos_core::session::ChaosSession;
-use tool_chaos_core::stream_probe::{run_stream_probe_suite, ProbeTransportFilter};
+use tool_chaos_core::stream_probe::{
+    run_stream_probe_suite, NaiveStreamClient, ProbeTransportFilter,
+};
 use tool_chaos_core::suite::demo_ops_cassette;
 
 fn raw_post(
@@ -840,5 +842,32 @@ fn sse_emit_ghost_after_cancel_delivers_ghost_without_counting_as_suppressed() {
     assert_eq!(
         sse_rep.suppressed_ghost_responses, 0,
         "delivered ghost response on /sse must not increment suppressed_ghost_responses"
+    );
+}
+
+#[test]
+fn naive_stream_client_single_read_distinguishes_whole_vs_fragmented_stdio_lines() {
+    let naive = NaiveStreamClient;
+    let target_id = JsonRpcId::String("utf8-check".to_string());
+    let full_line = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": "utf8-check",
+        "result": {"label": "€売上-stdio", "ok": true}
+    }))
+    .expect("serialize")
+    .into_iter()
+    .chain(std::iter::once(b'\n'))
+    .collect::<Vec<u8>>();
+
+    // Complete single-read payload succeeds with normal 4096-byte buffer.
+    assert!(
+        naive.read_stdio_single_read(Cursor::new(full_line.clone()), &target_id, "€売上-stdio"),
+        "whole-line read must succeed"
+    );
+
+    // Partial first fragment fails because naive reader does not buffer until newline.
+    assert!(
+        !naive.read_stdio_single_read(Cursor::new(&full_line[..5]), &target_id, "€売上-stdio"),
+        "partial fragment read must fail"
     );
 }

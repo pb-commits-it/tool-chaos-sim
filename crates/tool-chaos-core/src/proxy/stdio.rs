@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const PIPE_CHANNEL_BOUND: usize = 128;
 const MAX_TIMED_OUT_IDS: usize = 1024;
+const MAX_QUEUED_CLIENT_LINES: usize = 4096;
 
 /// Reads a single `\n`-terminated UTF-8 line while enforcing a strict `max_bytes` ceiling
 /// *before* allocation grows unboundedly.
@@ -126,7 +127,9 @@ fn spawn_client_reader<R: BufRead + Send + 'static>(
     rx
 }
 
-fn spawn_upstream_reader(up_out: ChildStdout) -> Receiver<Result<String, ProxyError>> {
+fn spawn_upstream_reader<R: Read + Send + 'static>(
+    up_out: R,
+) -> Receiver<Result<String, ProxyError>> {
     let (tx, rx) = mpsc::sync_channel(PIPE_CHANNEL_BOUND);
     let _ = thread::Builder::new()
         .name("tcs-stdio-up-out".to_string())
@@ -156,11 +159,11 @@ enum UpstreamWait {
     Eof,
 }
 
-struct BidirectionalRelay<'a, W: Write> {
+struct BidirectionalRelay<'a, WClient: Write, WUp: Write> {
     client_rx: &'a Receiver<Result<String, ProxyError>>,
     up_rx: &'a Receiver<Result<String, ProxyError>>,
-    up_in: &'a mut ChildStdin,
-    client_out: &'a mut W,
+    up_in: &'a mut WUp,
+    client_out: &'a mut WClient,
     queued_client_lines: VecDeque<String>,
     queued_registered_ids: HashSet<JsonRpcId>,
     timed_out_ids: HashSet<JsonRpcId>,
@@ -170,7 +173,7 @@ struct BidirectionalRelay<'a, W: Write> {
     upstream_eof: bool,
 }
 
-impl<W: Write> BidirectionalRelay<'_, W> {
+impl<WClient: Write, WUp: Write> BidirectionalRelay<'_, WClient, WUp> {
     fn record_timed_out_id(&mut self, id: JsonRpcId) {
         if self.timed_out_ids.insert(id.clone()) {
             self.timed_out_order.push_back(id);
@@ -306,11 +309,24 @@ impl<W: Write> BidirectionalRelay<'_, W> {
                                             &req_id,
                                         );
                                         if self.queued_registered_ids.contains(&req_id) {
+                                            if self.queued_client_lines.len()
+                                                >= MAX_QUEUED_CLIENT_LINES
+                                            {
+                                                return Err(ProxyError::Protocol(format!(
+                                                    "maximum queued pipelined client messages ({MAX_QUEUED_CLIENT_LINES}) exceeded"
+                                                )));
+                                            }
                                             // Keep cancel ordered behind its still-queued request.
                                             self.queued_client_lines.push_back(cline);
                                             continue;
                                         }
                                     } else if !self.queued_client_lines.is_empty() {
+                                        if self.queued_client_lines.len() >= MAX_QUEUED_CLIENT_LINES
+                                        {
+                                            return Err(ProxyError::Protocol(format!(
+                                                "maximum queued pipelined client messages ({MAX_QUEUED_CLIENT_LINES}) exceeded"
+                                            )));
+                                        }
                                         // Preserve client ordering relative to queued requests.
                                         self.queued_client_lines.push_back(cline);
                                         continue;
@@ -324,6 +340,26 @@ impl<W: Write> BidirectionalRelay<'_, W> {
                                 }
                                 Ok(JsonRpcMessage::Request(queued_req)) => {
                                     let clean_queued = strip_internal_chaos_params(&queued_req);
+                                    if self.queued_client_lines.len() >= MAX_QUEUED_CLIENT_LINES {
+                                        let err_resp = JsonRpcResponse::error(
+                                            clean_queued.id,
+                                            JsonRpcError::new(
+                                                McpErrorCode::INTERNAL_ERROR,
+                                                format!(
+                                                    "maximum queued pipelined client messages ({MAX_QUEUED_CLIENT_LINES}) reached"
+                                                ),
+                                                Some(json!({"status": 503})),
+                                            ),
+                                        );
+                                        writeln!(
+                                            self.client_out,
+                                            "{}",
+                                            serde_json::to_string(&err_resp)
+                                                .map_err(|e| ProxyError::Protocol(e.to_string()))?
+                                        )?;
+                                        self.client_out.flush()?;
+                                        continue;
+                                    }
                                     if self
                                         .cancel_tracker
                                         .register_in_flight(
@@ -723,6 +759,18 @@ pub fn run_stdio_proxy<R: BufRead + Send + 'static, W: Write>(
     run_stdio_proxy_with_timeout(client_in, client_out, opts, UPSTREAM_READ_TIMEOUT)
 }
 
+/// Internal configuration for [`run_stdio_proxy_over_streams`].
+pub(crate) struct StdioStreamConfig<'a> {
+    pub schedule: FaultSchedule,
+    pub seed: u64,
+    pub invariants: InvariantConfig,
+    pub baseline_healthy_calls: u32,
+    pub cassette_out: Option<&'a Path>,
+    pub report_out: Option<&'a Path>,
+    pub enforce_invariants: bool,
+    pub upstream_timeout: Duration,
+}
+
 /// Variant of [`run_stdio_proxy`] accepting a custom per-request upstream response timeout.
 pub fn run_stdio_proxy_with_timeout<R: BufRead + Send + 'static, W: Write>(
     client_in: R,
@@ -731,7 +779,7 @@ pub fn run_stdio_proxy_with_timeout<R: BufRead + Send + 'static, W: Write>(
     upstream_timeout: Duration,
 ) -> Result<SessionReport, ProxyError> {
     let mut guard = ChildGuard::spawn(opts.upstream_cmd)?;
-    let mut up_in = guard
+    let up_in = guard
         .child
         .stdin
         .take()
@@ -742,16 +790,51 @@ pub fn run_stdio_proxy_with_timeout<R: BufRead + Send + 'static, W: Write>(
         .take()
         .ok_or_else(|| ProxyError::Upstream("upstream stdout unavailable".to_string()))?;
 
+    let report = run_stdio_proxy_over_streams(
+        client_in,
+        client_out,
+        up_out,
+        up_in,
+        StdioStreamConfig {
+            schedule: opts.schedule,
+            seed: opts.seed,
+            invariants: opts.invariants,
+            baseline_healthy_calls: opts.baseline_healthy_calls,
+            cassette_out: opts.cassette_out,
+            report_out: opts.report_out,
+            enforce_invariants: opts.enforce_invariants,
+            upstream_timeout,
+        },
+    )?;
+    guard.shutdown_graceful();
+    Ok(report)
+}
+
+/// Core interposing `stdio` proxy engine operating over arbitrary bidirectional byte streams
+/// (`client_in`/`client_out` and `up_out`/`up_in`).
+pub(crate) fn run_stdio_proxy_over_streams<
+    RClient: BufRead + Send + 'static,
+    WClient: Write,
+    RUp: Read + Send + 'static,
+    WUp: Write,
+>(
+    client_in: RClient,
+    client_out: &mut WClient,
+    up_out: RUp,
+    mut up_in: WUp,
+    cfg: StdioStreamConfig<'_>,
+) -> Result<SessionReport, ProxyError> {
+    let upstream_timeout = cfg.upstream_timeout;
     let client_rx = spawn_client_reader(client_in);
     let up_rx = spawn_upstream_reader(up_out);
 
     let mut recorder = CassetteRecorder::new("stdio");
     let mut session = ChaosSession::new(
         Cassette::new("stdio", vec![], json!({})),
-        opts.schedule,
-        opts.seed,
-        opts.invariants,
-        opts.baseline_healthy_calls.max(1),
+        cfg.schedule,
+        cfg.seed,
+        cfg.invariants,
+        cfg.baseline_healthy_calls.max(1),
     );
     let started = Instant::now();
 
@@ -1025,18 +1108,17 @@ pub fn run_stdio_proxy_with_timeout<R: BufRead + Send + 'static, W: Write>(
     }
 
     drop(up_in);
-    guard.shutdown_graceful();
 
-    if let Some(cassette_path) = opts.cassette_out {
+    if let Some(cassette_path) = cfg.cassette_out {
         let cassette = recorder.finish();
         cassette.save_to_path(cassette_path)?;
     }
 
     let report = session.build_session_report();
-    if let Some(report_path) = opts.report_out {
+    if let Some(report_path) = cfg.report_out {
         write_report_file(report_path, &report)?;
     }
-    if opts.enforce_invariants && !report.passed {
+    if cfg.enforce_invariants && !report.passed {
         return Err(ProxyError::InvariantViolation(report.violations.len()));
     }
     Ok(report)
@@ -1132,4 +1214,97 @@ pub(crate) fn write_report_file(path: &Path, report: &SessionReport) -> Result<(
         serde_json::to_string_pretty(report).map_err(|e| ProxyError::Protocol(e.to_string()))?;
     std::fs::write(path, json)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fault::ExpectedResolution;
+    use std::net::{TcpListener, TcpStream};
+
+    fn loopback_pipe() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let w = TcpStream::connect(addr).expect("connect");
+        let (r, _) = listener.accept().expect("accept");
+        let _ = w.set_nodelay(true);
+        let _ = r.set_nodelay(true);
+        (w, r)
+    }
+
+    #[test]
+    fn pipelined_client_queue_is_bounded_at_max_queued_client_lines() {
+        let (mut client_tx, proxy_in) = loopback_pipe();
+        let (up_in, srv_in) = loopback_pipe();
+        let (mut srv_out, up_out) = loopback_pipe();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        let up_thread = thread::spawn(move || {
+            let mut br = BufReader::new(srv_in);
+            let mut line = String::new();
+            if br.read_line(&mut line).unwrap_or(0) > 0 {
+                let _ = writeln!(
+                    srv_out,
+                    r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":"q","progress":1}}}}"#
+                );
+                let _ = srv_out.flush();
+                let _ = ready_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            }
+        });
+
+        let proxy_thread = thread::spawn(move || {
+            let mut out = Vec::new();
+            run_stdio_proxy_over_streams(
+                BufReader::new(proxy_in),
+                &mut out,
+                up_out,
+                up_in,
+                StdioStreamConfig {
+                    schedule: FaultSchedule::named(
+                        "clean",
+                        vec![],
+                        ExpectedResolution::MustRecover,
+                    ),
+                    seed: 1,
+                    invariants: InvariantConfig::default(),
+                    baseline_healthy_calls: 1,
+                    cassette_out: None,
+                    report_out: None,
+                    enforce_invariants: false,
+                    upstream_timeout: Duration::from_secs(5),
+                },
+            )
+        });
+
+        writeln!(client_tx, r#"{{"jsonrpc":"2.0","id":1,"method":"ping"}}"#).unwrap();
+        client_tx.flush().unwrap();
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ready");
+
+        // Queue one pipelined request, then flood notifications past MAX_QUEUED_CLIENT_LINES.
+        let mut flood = String::from("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");
+        for _ in 0..=MAX_QUEUED_CLIENT_LINES {
+            flood.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/ping\"}\n");
+        }
+        let _ = client_tx.write_all(flood.as_bytes());
+        let _ = client_tx.flush();
+        drop(client_tx);
+
+        let res = proxy_thread.join().expect("join proxy");
+        drop(release_tx);
+        up_thread.join().expect("join upstream");
+
+        match res {
+            Err(ProxyError::Protocol(msg)) => {
+                assert!(
+                    msg.contains("maximum queued pipelined client messages"),
+                    "unexpected protocol error: {msg}"
+                );
+            }
+            other => panic!("expected queued pipelined cap Protocol error, got {other:?}"),
+        }
+    }
 }
